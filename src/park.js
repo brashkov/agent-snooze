@@ -13,7 +13,7 @@ import { connectorFor } from './terminals/index.js';
 import { selfCommand } from './invoke.js';
 import { claudeRenameName, pickLabel } from './names.js';
 import { findTranscript } from './agents/claude.js';
-import { surfaceOfPid } from './terminals/cmux.js';
+import { surfaceOfPid, hibernateSupport, insideCmux, verifyPane } from './terminals/cmux.js';
 import { writeParked, removeParked, recordKey, hookParkedFile } from './state.js';
 
 export { writeParked, removeParked, listParked, findParked, findByTty, parkedFile, recordKey } from './state.js';
@@ -206,6 +206,32 @@ export function unmarkPane(rec, ctx) {
   try { conn?.unmark?.(rec.pane, rec.mark, ctx); } catch { /* best effort */ }
 }
 
+// ---------- cmux native hibernation (0.4.0) ----------
+export const HIBERNATE_METHOD = 'cmux-hibernate';
+
+/**
+ * How a session in a cmux tab is handled, when this cmux has `agent hibernate`:
+ *   null                         not a cmux tab, or an old cmux: the classic kill + park path
+ *   { mode: 'hibernate' }        verified cmux tab: cmux hibernates it natively
+ *   { mode: 'skip', why }        runs in cmux but the tab cannot be proven / reached: never killed
+ * A session whose pane belongs to another connector (tmux started from a cmux tab) keeps that connector.
+ */
+export function cmuxPlan(session, pane, { run = defaultRun, env = process.env } = {}) {
+  if (pane && pane.connector !== 'cmux') return null;
+  let surf = pane?.id || null;
+  if (!surf) { try { surf = surfaceOfPid(session.pid, { run, env }); } catch { surf = null; } }
+  if (!surf) return null;
+  if (!hibernateSupport({ run, env })) return null;
+  if (!pane) {
+    return { mode: 'skip', why: insideCmux(env)
+      ? `runs in cmux tab ${surf} but that tab could not be verified; cmux hibernation not attempted, not killing`
+      : `runs in cmux tab ${surf}, but agent-snooze is not running inside cmux (cmux only accepts commands from its own tabs); run agent-snooze from a cmux tab so cmux can hibernate it, not killing` };
+  }
+  const v = verifyPane(pane, { run, env, pid: session.pid });
+  if (!v.ok) return { mode: 'skip', why: `cannot verify cmux tab (${v.why}); not killing` };
+  return { mode: 'hibernate' };
+}
+
 /**
  * Snooze one evaluated candidate. Returns { ok, how, method, ms, freedMb } and logs every step.
  */
@@ -223,6 +249,13 @@ export function snooze(c, {
   if (!isAlive(session.pid)) { log(`ABORT ${tag}: process already gone`); return { ok: false }; }
   const changed = adapter.recheck?.(session);
   if (changed) { log(`ABORT ${tag}: ${changed}`); return { ok: false }; }
+
+  // 0.4.0: cmux tabs go to cmux's own Agent Hibernation when this cmux has it. cmux kills, shows its placeholder and
+  // resumes on visit. A refusal is final: never fall back to killing.
+  let plan;
+  try { plan = cmuxPlan(session, pane, { run, env }); } catch (e) { plan = { mode: 'skip', why: `cmux check failed (${e.message}); not killing` }; }
+  if (plan?.mode === 'skip') { log(`SKIP ${tag}: ${plan.why}`); return { ok: false, skipped: true, why: plan.why }; }
+  if (plan?.mode === 'hibernate') return hibernateOne(c, pane, { env, log, run, isAlive, connector, sleep, now, tag });
 
   // HARD RULE (0.3.2): a connector that can prove which tab the session runs in (cmux) must prove it before we touch
   // that tab. On any doubt: nothing is done to the tab, the TTY message is used instead.
@@ -261,9 +294,11 @@ export function snooze(c, {
 
   const ctx = { run, env };
   const conn = method !== 'hook' && method !== 'tty' ? connector(pane) : null;
-  // Stop the terminal from restarting the agent once it exits (cmux: clear the tab's resume binding).
-  if (conn?.beforeClose) {
-    try { const note = conn.beforeClose(pane, { ...ctx, pid: session.pid }); if (note) log(`${tag}: ${note}`); } catch (e) { log(`WARN ${tag}: ${e.message}`); }
+  // Stop the terminal from restarting the agent once it exits (cmux: clear the tab's resume binding). Done for the
+  // verified pane whatever the park method (0.4.0 fix: a hooked cmux shell used to keep its binding).
+  const paneConn = pane ? connector(pane) : null;
+  if (paneConn?.beforeClose) {
+    try { const note = paneConn.beforeClose(pane, { ...ctx, pid: session.pid }); if (note) log(`${tag}: ${note}`); } catch (e) { log(`WARN ${tag}: ${e.message}`); }
   }
 
   const closed = close(session.pid, { timeoutMs });
@@ -297,4 +332,35 @@ export function snooze(c, {
 
   log(`SNOOZED ${tag} via SIGTERM${slow}, parked=${shown}${mark ? ', tab marked 💤' : ''}, freed ~${c.memMb}MB, idle ${(c.idle ?? 0).toFixed(1)}d`);
   return { ok: true, method: shown, ms: closed.ms, freedMb: c.memMb };
+}
+
+/** cmux native hibernation of one verified tab. Records the session (method cmux-hibernate) only when cmux confirms. */
+function hibernateOne(c, pane, { env, log, run, isAlive, connector, sleep, now, tag }) {
+  const { session, adapter } = c;
+  const conn = connector(pane);
+  if (!conn?.hibernate) { log(`SKIP ${tag}: cmux connector cannot hibernate; not killing`); return { ok: false, skipped: true }; }
+  const t0 = now();
+  let r;
+  try { r = conn.hibernate(pane, { run, env, pid: session.pid }); } catch (e) { r = { ok: false, reason: e.message }; }
+  if (!r?.ok) {
+    log(`SKIP: cmux refused hibernate: ${r?.reason || 'unknown'} [${tag}]`);
+    return { ok: false, refused: true, code: r?.code || null, why: r?.reason || null };
+  }
+  // cmux waits for the agent's exit before answering; allow a short grace for the process table to catch up.
+  for (let i = 0; i < 40 && isAlive(session.pid); i++) sleep(250);
+  const gone = !isAlive(session.pid);
+  const resume = adapter.resumeCommand(session);
+  const renameName = session.name || (session.agent === 'claude' && session.home
+    ? claudeRenameName(findTranscript(session.home, session.sessionId)) : null);
+  const { label, tabName } = pickLabel({ tabName: pane.tabName || null, renameName, fallback: pane.label || session.sessionId.slice(0, 8) });
+  writeParked({
+    v: 2, agent: session.agent, sessionId: session.sessionId, cwd: resume.cwd, resume,
+    label, tabName, surface: String(pane.id).toUpperCase(),
+    idleDays: Math.round(c.idle ?? 0), pid: session.pid, tty: session.tty,
+    pane: { connector: 'cmux', id: pane.id, label: pane.label ?? null, shellPid: pane.shellPid ?? null },
+    method: HIBERNATE_METHOD, mark: null, parkedAt: new Date().toISOString(),
+  }, env);
+  const ms = now() - t0;
+  log(`HIBERNATED (cmux native) ${tag}${gone ? '' : ` (WARN pid ${session.pid} still alive after cmux confirmed)`}, freed ~${c.memMb}MB, idle ${(c.idle ?? 0).toFixed(1)}d; open the tab in cmux to resume`);
+  return { ok: true, method: HIBERNATE_METHOD, ms, freedMb: gone ? c.memMb : 0 };
 }

@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.4.0
+
+- cmux: agent-snooze now hands idle cmux tabs to cmux's built-in Agent Hibernation (`cmux agent hibernate <tab id> --json`) instead of closing the agent itself. cmux stops the agent, shows its placeholder with a Resume button, and resumes the same session when you open the tab. agent-snooze keeps the idle-days rule, `--only`, the dry run (`WOULD-HIBERNATE (cmux native)`), the log (`HIBERNATED (cmux native)`) and the parked list (`via cmux-hibernate`).
+- If cmux refuses (tab on screen, agent busy, unsent input, background work, nothing cmux can resume...), the run logs `SKIP: cmux refused hibernate: <reason>` and leaves the agent running. It never falls back to killing it. A cmux session whose tab cannot be verified, or a run from outside cmux, is skipped too.
+- `agent-snooze wake --session <id>` (and the pick-list) wakes a cmux-hibernated tab through `cmux agent wake`, in place, and clears the record once the agent runs. If the tab id is gone (cmux restarted), it says to open the tab in cmux, where it resumes on visit. `repark` never touches cmux-hibernated records.
+- Older cmux without `agent hibernate` (detected from `--help`) keeps the 0.3.x close + 💤 park path. Fix there: the tab's resume binding is now cleared whatever the park method (a cmux tab with the shell hook used to keep it, so cmux could restart the agent). `AGENT_SNOOZE_CMUX_NO_HIBERNATE=1` forces the old path.
+- `test/live-cmux-hibernate.sh`: live test with a real Claude in a throwaway, off-screen cmux workspace (hibernate, wake into the same session, optional restart check).
+
 ## 0.3.4
 
 - Safer `agent-snooze wake` without `--session`. It used to pick the record by the current tty, but cmux gives tabs new ids after a restart and ttys get reused, so it could wake the wrong session. Now the tty counts only when the record was parked after the last boot (macOS: `sysctl kern.boottime`) in this same terminal: in cmux the tab's `CMUX_SURFACE_ID` must match the one the session ran in (now stored in the record), in tmux `TMUX_PANE` must match.

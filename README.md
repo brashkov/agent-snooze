@@ -136,14 +136,20 @@ Each entry of `parked --json` has `agent`, `sessionId`, `cwd`, `label`, `connect
 | Terminal.app | Full | macOS asks once for Automation permission |
 | Kitty | Full | Needs remote control, see below |
 | WezTerm | Full | Uses the running GUI's socket |
-| cmux | Full | Run from a cmux tab (cmux only accepts commands from its own tabs). Tabs are identified by cmux's own tab id. After a cmux restart, sleeping tabs come back as a plain shell (no 💤): run `agent-snooze wake` for a pick-list of sleeping sessions |
+| cmux | Full | Uses cmux's built-in Agent Hibernation per tab (needs cmux with `agent hibernate`). Run from a cmux tab. Older cmux: the classic 💤 park, see below |
 | Anything else | Fallback | 💤 message in the tab, then run `agent-snooze wake` |
 
 "Full" means the 💤 prompt appears in the tab by itself and Enter resumes.
 
 **Safety rule for every terminal.** agent-snooze types the 💤 line only into a tab that sits at a plain shell, with no `claude`/`codex` (or other agent) process on its tty, for 1.5 seconds in a row, and it types right after the last check. If the terminal starts the agent again by itself, nothing is typed: the run logs `ABORT-PARK`, drops the parked record and tells you why.
 
-**cmux notes.** cmux keeps a "resume binding" per tab (from its claude/codex hooks) and can start the agent again in that tab after it exits, notably in tabs it restored after cmux itself relaunched. Before closing an agent in cmux, agent-snooze runs `cmux surface resume clear` for that tab, so cmux does not restart it; on wake, `claude --resume` runs through cmux's claude wrapper again and the binding comes back by itself. A side effect: if cmux restarts while a tab is asleep, it restores a plain shell there. Run `agent-snooze wake` in any tab: cmux gives tabs new ids and reuses ttys after a restart, so it shows a numbered pick-list of sleeping sessions (agent, name, folder, idle days); type the number to resume, or `q`. cmux also has its own **Agent Hibernation** (`cmux agent-hibernation on`, or `cmux agent hibernate <surface>` for one tab): it frees idle background agents and resumes them when you open the tab. If you only use cmux, that is a good alternative; agent-snooze adds the idle-days rule, the shared parked list and the other terminals. **Which tab is which** comes only from the processes themselves: each process in a cmux tab carries that tab's `CMUX_SURFACE_ID`. The ttys cmux reports (tree, saved session file) can be stale after a cmux relaunch and are never used to pick a tab. Before clearing a binding or typing, agent-snooze re-checks that the tab is the session's own; on any doubt it logs `ABORT-PARK: cannot verify cmux tab`, leaves the tab alone and writes the 💤 message to the session's tty. Known limit: a restored tab that only holds a plain shell cannot be proven (macOS hides a login shell's environment), so `repark` skips it. Run agent-snooze from a cmux tab: cmux only accepts commands from its own tabs. From anywhere else (cron, another terminal) agent-snooze logs one hint ("run from a cmux tab") and cmux sessions get the 💤 message in the tab (run `agent-snooze wake` there).
+**cmux notes.** With a cmux that has `cmux agent hibernate`, agent-snooze does not close cmux agents itself. For each idle session in a cmux tab it asks cmux to hibernate that one tab (`cmux agent hibernate <tab id> --json`). cmux then does the rest: it stops the agent, swaps the tab for a light placeholder with a **Resume** button, and resumes the same conversation by itself when you open the tab again. What you see: the tab stays in its place, shows cmux's placeholder instead of a 💤 line, and comes back when you click it. The dry run says `WOULD-HIBERNATE (cmux native)`, the log `HIBERNATED (cmux native)`, and `agent-snooze parked` lists it `via cmux-hibernate`. `agent-snooze wake --session <id>` (or the pick-list) asks cmux to wake that tab in place; the record clears once the agent runs again.
+
+cmux runs its own checks and can say no: **tabs visible on screen are skipped by cmux** (switch to another tab or workspace first), as are busy agents, tabs with typed but unsent input, agents with background work, or agents cmux cannot resume. agent-snooze then logs `SKIP: cmux refused hibernate: <reason>` and leaves the agent running; it never falls back to killing it.
+
+**Which tab is which** comes only from the processes themselves: each process in a cmux tab carries that tab's `CMUX_SURFACE_ID`. The ttys cmux reports (tree, saved session file) can be stale after a cmux relaunch and are never used to pick a tab. agent-snooze re-checks that the tab is the session's own before asking cmux anything; on doubt it skips the session. Run agent-snooze from a cmux tab: cmux only accepts commands from its own tabs. From anywhere else (cron, another terminal) cmux sessions are skipped with a hint.
+
+**Older cmux (no `agent hibernate`, e.g. 0.64):** the classic path. agent-snooze runs `cmux surface resume clear` for the tab (so cmux does not restart the agent), closes the agent, and types the 💤 line (tab renamed `💤 <name>`); Enter resumes. If cmux restarts while a tab is asleep, the tab comes back as a plain shell: run `agent-snooze wake` for a numbered pick-list. On any doubt about the tab it logs `ABORT-PARK: cannot verify cmux tab` and writes the 💤 message to the session's tty. Force this path with `AGENT_SNOOZE_CMUX_NO_HIBERNATE=1`.
 
 **Kitty setup.** Add to `kitty.conf` and restart Kitty:
 
@@ -177,7 +183,7 @@ The check before each prompt is a plain file test. It starts no process.
 |---|---|
 | `agent-snooze` | Dry run: list sessions and what would happen |
 | `agent-snooze --apply` | Snooze idle sessions |
-| `agent-snooze wake` | Resume the session parked on this terminal (`--session <id>`: that session). The terminal counts only when the session was parked in it after the last boot (and, in cmux, in the same tab); otherwise it shows a numbered pick-list (not interactive: prints the list, exits 1) |
+| `agent-snooze wake` | Resume the session parked on this terminal (`--session <id>`: that session; a cmux-hibernated one is woken by cmux in its tab). The terminal counts only when the session was parked in it after the last boot (and, in cmux, in the same tab); otherwise it shows a numbered pick-list (not interactive: prints the list, exits 1) |
 | `agent-snooze parked` | Show all parked sessions and their resume commands (`--json` for tools; alias `list`) |
 | `agent-snooze is-parked <sessionId>` | Exit 0 if that session is parked, else 1 |
 | `agent-snooze repark [--apply]` | After a reboot: show the 💤 prompt again in matching tabs |
@@ -195,6 +201,7 @@ The check before each prompt is a plain file test. It starts no process.
 | `AGENT_SNOOZE_HOME` | State folder (default `~/.agent-snooze`) |
 | `AGENT_SNOOZE_KITTY_SOCKET` | Kitty remote-control socket |
 | `AGENT_SNOOZE_DISABLE_CMUX=1` | Turn the cmux connector off (on by default) |
+| `AGENT_SNOOZE_CMUX_NO_HIBERNATE=1` | In cmux, use the classic close + 💤 park instead of cmux's own hibernation |
 | `AGENT_SNOOZE_TMUX`, `AGENT_SNOOZE_HERDR`, `AGENT_SNOOZE_HERDR_APP` | Paths to `tmux`, `herdr-core`, `herdr-app` |
 
 ## Running it on a schedule
@@ -211,7 +218,7 @@ On macOS this installs a LaunchAgent, `~/Library/LaunchAgents/dev.agent-snooze.d
 
 On Linux, `schedule on` prints a crontab line to add with `crontab -e` (cron does not catch up after sleep; use anacron or a systemd timer if you need that).
 
-In a scheduled run, iTerm2 and Terminal.app need the Automation permission granted to `node`, and cmux is not reachable, so those tabs get the fallback message.
+In a scheduled run, iTerm2 and Terminal.app need the Automation permission granted to `node`, and cmux is not reachable: with cmux hibernation its sessions are skipped (older cmux: fallback message).
 
 ## FAQ
 

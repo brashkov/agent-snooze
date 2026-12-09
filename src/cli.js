@@ -3,7 +3,7 @@ import { makeLogger } from './log.js';
 import { AGENTS } from './agents/index.js';
 import { listAllPanes } from './terminals/index.js';
 import { evaluate, protectedPids } from './discover.js';
-import { snooze, parkMethod } from './park.js';
+import { snooze, parkMethod, cmuxPlan, HIBERNATE_METHOD } from './park.js';
 import { listParked, findParked, pruneRunning, publicRecord } from './state.js';
 import { repark } from './repark.js';
 import { schedule } from './schedule.js';
@@ -18,6 +18,7 @@ Usage:
   agent-snooze [--days N] [--only <pid|pane|session>]   dry run: show what would be snoozed
   agent-snooze --apply [--days N] [--only ...]           snooze idle sessions
   agent-snooze wake [--now] [--emit]                     resume the session parked on this terminal
+                                                         (cmux-hibernated: asks cmux to wake its tab)
                                                          (unproven terminal, e.g. after a cmux restart: pick-list)
                                                          (--emit: print the resume command for eval;
                                                          --shell fish: quote for fish; --lazy: print the shell-only wait line)
@@ -34,6 +35,9 @@ Options:
   --days N     idle threshold in days (default ${DEFAULT_DAYS}); idle = newest message in the transcript
   --only X     limit to one pid, pane id (tmux %3, herdr t5) or session id prefix
   --apply      actually close and park (default is a dry run)
+
+cmux with \`agent hibernate\`: agent-snooze hands idle cmux tabs to cmux's own Agent Hibernation
+(WOULD-HIBERNATE / HIBERNATED); if cmux refuses (tab on screen, busy, unsent input...) the agent is left running.
 `;
 
 export function parseArgs(argv) {
@@ -89,7 +93,13 @@ function snoozeCmd(o) {
     const s = r.session;
     const where = r.pane ? `${r.pane.connector} ${r.pane.id} "${r.pane.label}"` : (s.tty || 'no tty');
     const idle = r.idle == null ? '' : ` idle ${r.idle.toFixed(1)}d`;
-    if (r.ok) {
+    let plan = null;
+    if (r.ok) { try { plan = cmuxPlan(s, r.pane, { run, env }); } catch (e) { plan = { mode: 'skip', why: `cmux check failed (${e.message}); not killing` }; } }
+    if (plan?.mode === 'skip') { r.ok = false; r.reason = plan.why; }
+    if (r.ok && plan?.mode === 'hibernate') {
+      r.method = HIBERNATE_METHOD;
+      log(`${o.apply ? 'HIBERNATING' : 'WOULD-HIBERNATE'} (cmux native) ${s.agent} pid ${s.pid} ${s.sessionId.slice(0, 8)} [${where}]${idle} mem ${r.memMb}MB`);
+    } else if (r.ok) {
       r.method = parkMethod(s, r.pane, procs, env);
       log(`${o.apply ? 'SNOOZING' : 'WOULD-SNOOZE'} ${s.agent} pid ${s.pid} ${s.sessionId.slice(0, 8)} [${where}]${idle} mem ${r.memMb}MB park=${r.method}`);
     } else {
@@ -99,14 +109,15 @@ function snoozeCmd(o) {
   const cands = results.filter((r) => r.ok);
   if (!o.apply) { log(`dry run: ${cands.length} of ${results.length} would be snoozed (add --apply)`); return 0; }
 
-  let done = 0, freed = 0;
+  let done = 0, freed = 0, skipped = 0;
   const aborted = [];
   for (const c of cands) {
     const res = snooze(c, { procs, env, log, run });
     if (res.ok) { done++; freed += res.freedMb || 0; }
     else if (res.aborted) aborted.push({ c, res });
+    else if (res.refused || res.skipped) skipped++;
   }
-  log(`done: snoozed ${done} of ${cands.length}, freed ~${freed}MB`);
+  log(`done: snoozed ${done} of ${cands.length}${skipped ? ` (${skipped} skipped: cmux refused or could not verify; nothing killed)` : ''}, freed ~${freed}MB`);
   for (const { c, res } of aborted) {
     log(`ABORT-PARK ${c.session.agent} ${c.session.sessionId.slice(0, 8)}: ${res.why}. ${res.hint}`);
   }
@@ -130,7 +141,10 @@ function parkedCmd(o) {
   if (!records.length) { console.log('No snoozed sessions.'); return 0; }
   for (const p of records) {
     const where = p.pane ? `${p.pane.connector} ${p.pane.id}` : (p.tty || 'no tab');
-    console.log(`${p.agent} ${p.sessionId}  "${p.label}"  [${where}]  parked ${p.parkedAt}${p.reparkedAt ? `, re-parked ${p.reparkedAt}` : ''} via ${p.method}\n    resume: ${resumeLine(p)}`);
+    const how = p.method === HIBERNATE_METHOD
+      ? `open the tab in cmux (it resumes on visit), or: agent-snooze wake --session ${p.sessionId}`
+      : resumeLine(p);
+    console.log(`${p.agent} ${p.sessionId}  "${p.label}"  [${where}]  parked ${p.parkedAt}${p.reparkedAt ? `, re-parked ${p.reparkedAt}` : ''} via ${p.method}\n    resume: ${how}`);
   }
   return 0;
 }

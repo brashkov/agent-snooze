@@ -1,5 +1,10 @@
 // cmux connector (manaflow-ai cmux).
 //
+// 0.4.0: with a cmux that has `agent hibernate <surface>`, cmux tabs are handed to cmux's own Agent Hibernation
+// (`hibernate` / `wake` below, used by park.js `cmuxPlan`): cmux kills, shows its placeholder + Resume button and
+// resumes on tab visit. The resume-binding clearing, typed wait line and rename-tab below are the FALLBACK for older
+// cmux versions only (detected from offline `--help`).
+//
 // WHICH TAB A SESSION RUNS IN (0.3.2):
 //   Only from live process data. Every process cmux starts in a tab carries that tab's CMUX_SURFACE_ID (a UUID)
 //   and CMUX_WORKSPACE_ID in its environment (macOS: `ps axeww`). That is the tab the process really runs in.
@@ -199,6 +204,66 @@ export function verifyPane(pane, { run = defaultRun, env = process.env, pid = nu
 
 const where = (pane) => ['--surface', pane.id, ...(isUuid(pane.workspace) ? ['--workspace', pane.workspace] : [])];
 
+// ---------- cmux native Agent Hibernation (0.4.0) ----------
+// With a cmux that has `agent hibernate <surface>` (socket `agent.hibernate`), agent-snooze no longer kills cmux agents
+// itself: cmux runs its own checks (off screen, idle, no unsent input, no background work), snapshots the transcript,
+// kills the agent, shows its placeholder with a Resume button and resumes the agent when the tab is visited.
+// Older cmux (e.g. 0.64.13: only `agent-hibernation on|off`): the 0.3.x kill + wait-line path stays as a fallback.
+
+/** Refusal codes cmux returns (AgentHibernationManualRefusal / AgentHibernationWakeRefusal). */
+export const HIBERNATE_CODES = ['surface_not_found', 'not_restorable', 'already_hibernated', 'not_running', 'visible',
+  'agent_busy', 'lifecycle_unknown', 'recently_active', 'unconfirmed_input', 'process_scope_unsafe', 'teardown_in_progress',
+  'teardown_refused', 'not_hibernated', 'resume_unavailable', 'invalid_params'];
+
+const supportCache = new WeakMap(); // run fn -> Map(bin -> support|null)
+/** Test hook: forget what `hibernateSupport` found. */
+export function resetHibernateSupport() { supportCache.delete(defaultRun); }
+
+/**
+ * Does this cmux CLI have per-tab hibernation? Read from offline `--help` text (works outside cmux).
+ * Returns { hibernate: [...argv prefix], wake: [...argv prefix] } or null (old cmux, or AGENT_SNOOZE_CMUX_NO_HIBERNATE=1).
+ */
+export function hibernateSupport({ run = defaultRun, env = process.env } = {}) {
+  if (env.AGENT_SNOOZE_CMUX_NO_HIBERNATE === '1') return null;
+  const b = bin(env);
+  if (!b) return null;
+  let m = supportCache.get(run);
+  if (!m) { m = new Map(); supportCache.set(run, m); }
+  if (m.has(b)) return m.get(b);
+  const text = (args) => { const r = run(b, args, { env, timeout: 10_000 }); return `${r?.stdout || ''}\n${r?.stderr || ''}`; };
+  const known = (t) => !/unknown command/i.test(t);
+  let s = null;
+  const a = text(['agent', 'hibernate', '--help']);
+  if (known(a) && /hibernate/i.test(a) && /surface/i.test(a)) s = { hibernate: ['agent', 'hibernate'], wake: ['agent', 'wake'] };
+  else {
+    const h = text(['agent-hibernation', '--help']);
+    if (known(h) && /hibernate\s*\|\s*wake|agent-hibernation\s+hibernate/i.test(h)) s = { hibernate: ['agent-hibernation', 'hibernate'], wake: ['agent-hibernation', 'wake'] };
+  }
+  m.set(b, s);
+  return s;
+}
+
+/**
+ * Parse a `cmux agent hibernate|wake <uuid> --json` result. Success: exit 0 and (JSON `hibernated|woke: true` or the
+ * plain "OK hibernated|woke" line). Anything else is a refusal: { ok: false, code, reason }.
+ */
+export function parseHibernateResult(r, kind = 'hibernate') {
+  const flag = kind === 'wake' ? 'woke' : 'hibernated';
+  const out = String(r?.stdout || '').trim(), err = String(r?.stderr || '').trim();
+  const json = (s) => { try { return JSON.parse(s); } catch { const i = s.indexOf('{'); if (i < 0) return null; try { return JSON.parse(s.slice(i)); } catch { return null; } } };
+  const j = json(out) || json(err);
+  const res = j?.result && typeof j.result === 'object' ? j.result : j;
+  if (r?.ok && (res?.[flag] === true || (!j && new RegExp(`^OK ${kind === 'wake' ? 'woke' : 'hibernated'}\\b`, 'm').test(out)))) return { ok: true };
+  const e = j?.error && typeof j.error === 'object' ? j.error : null;
+  const all = `${out}\n${err}`;
+  const code = (typeof e?.code === 'string' && e.code) || HIBERNATE_CODES.find((c) => new RegExp(`(^|[^a-z_])${c}([^a-z_]|$)`).test(all)) || null;
+  const firstLine = (s) => s.split('\n').map((l) => l.trim()).find(Boolean) || '';
+  let msg = (typeof e?.message === 'string' && e.message) || firstLine(err) || firstLine(out) || (r?.ok ? `cmux did not confirm ${kind}` : `cmux exited with an error`);
+  msg = msg.replace(/^error:\s*/i, '').slice(0, 200);
+  const reason = code && !msg.includes(code) ? `${code}: ${msg}` : msg;
+  return { ok: false, code, reason };
+}
+
 let hinted = false;
 
 export default {
@@ -238,7 +303,7 @@ export default {
   },
 
   /**
-   * Called right before the agent gets SIGTERM: clear the tab's resume binding so cmux does not restart the agent
+   * FALLBACK (cmux without `agent hibernate`). Called right before the agent gets SIGTERM: clear the tab's resume binding so cmux does not restart the agent
    * (0.2.4 incident). Verified first; on doubt nothing is cleared.
    * We do NOT `surface resume set --shell <wait line>`: CLI-set commands need the user's approval to auto-run.
    */
@@ -255,6 +320,27 @@ export default {
   relaunchHint: 'cmux started the agent again in that tab by itself, so nothing was typed into it. '
     + 'cmux restarts agents in tabs it restored (Settings > Terminal > Resume Agent Sessions on Reopen, '
     + 'or terminal.autoResumeAgentSessions in cmux.json). Turn that off, or use cmux\'s own `cmux agent hibernate <surface>` for that tab.',
+
+  /**
+   * cmux native hibernation of the verified tab. cmux runs every safety check itself and refuses with a reason.
+   * Never called on an unverified tab. Returns { ok } or { ok: false, code, reason }.
+   */
+  hibernate(pane, { run = defaultRun, env = process.env, pid = null } = {}) {
+    const s = hibernateSupport({ run, env });
+    if (!s) return { ok: false, code: 'unsupported', reason: 'this cmux has no `agent hibernate`' };
+    const v = verifyPane(pane, { run, env, pid });
+    if (!v.ok) return { ok: false, code: 'unverified', reason: `${VERIFY_FAIL} (${v.why})` };
+    // UUID only: a ref (surface:3) or index would be resolved by cmux against the caller's workspace.
+    return parseHibernateResult(run(bin(env), [...s.hibernate, U(pane.id), '--json'], { env, timeout: 130_000 }), 'hibernate');
+  },
+
+  /** `cmux agent wake <uuid>`: resume a hibernated tab in place (no focus change). */
+  wake(surfaceId, { run = defaultRun, env = process.env } = {}) {
+    if (!isUuid(surfaceId)) return { ok: false, code: 'invalid_params', reason: `no surface id on the record (${surfaceId})` };
+    const s = hibernateSupport({ run, env });
+    if (!s) return { ok: false, code: 'unsupported', reason: 'this cmux has no `agent wake`' };
+    return parseHibernateResult(run(bin(env), [...s.wake, U(surfaceId), '--json'], { env, timeout: 40_000 }), 'wake');
+  },
 
   /** Verified right before sending: this surface (by its env id) lives on exactly pane.tty, runs a shell and no agent. */
   typeLine(pane, text, { run = defaultRun, env = process.env } = {}) {

@@ -348,8 +348,12 @@ test('wezterm: tty_name maps panes, pane without tty stays unmapped, typeLine pi
 // procs: [{ pid, tty, stat, comm, args?, surf, ws? }]. Answers ps axeww / ps eww -p / ps -t; cmux calls are recorded.
 const SA = 'AAAAAAAA-0000-4000-8000-000000000001';   // test tab
 const SB = 'BBBBBBBB-0000-4000-8000-000000000002';   // the user's real tab
-function cmuxWorld(procs, { tree = null, failCmux = false } = {}) {
-  const cmuxCalls = [];
+const OLD_CMUX_HELP = { agent: "Unknown command 'agent'. Run 'cmux help' to see available commands.", hib: 'Usage: cmux agent-hibernation <on|off> [--json]\n\nEnable or disable Agent Hibernation.' };
+const NEW_CMUX_HELP = { agent: 'Usage: cmux agent hibernate <surface> [--workspace <id|ref|index>] [--json]', hib: 'Usage: cmux agent-hibernation <on|off> [--json]\n       cmux agent-hibernation <hibernate|wake> <surface> [--workspace <id|ref|index>] [--json]' };
+// hib: null = old cmux (0.64.13, no per-tab hibernate); NEW_CMUX_HELP = cmux with `agent hibernate`.
+// onHib(args) answers `agent hibernate|wake ...` calls; --help calls are read-only and kept apart in helpCalls.
+function cmuxWorld(procs, { tree = null, failCmux = false, hib = null, onHib = null } = {}) {
+  const cmuxCalls = [], helpCalls = [];
   const line = (p) => `${p.pid} ${p.ppid || 1} ${p.tty} ${p.args || p.comm} ${p.surf ? `CMUX_SURFACE_ID=${p.surf} CMUX_WORKSPACE_ID=${p.ws || 'CCCCCCCC-0000-4000-8000-000000000003'}` : ''} HOME=/h`;
   const run = (cmd, args) => {
     const ok = (stdout) => ({ ok: true, stdout, stderr: '' });
@@ -364,11 +368,17 @@ function cmuxWorld(procs, { tree = null, failCmux = false } = {}) {
       return ok(rows.map(f).join('\n') + '\n');
     }
     if (cmd === 'pgrep') return { ok: false, stdout: '', stderr: '' };
+    if (args.includes('--help')) {
+      helpCalls.push(args);
+      const h = hib || OLD_CMUX_HELP;
+      return args[0] === 'agent' ? (hib ? ok(h.agent) : { ok: false, stdout: '', stderr: h.agent }) : ok(h.hib);
+    }
     cmuxCalls.push(args);
+    if ((args[0] === 'agent' || args[0] === 'agent-hibernation') && onHib) return onHib(args);
     if (args[0] === 'tree') return tree ? ok(JSON.stringify(tree)) : { ok: false, stdout: '', stderr: 'x' };
     return failCmux ? { ok: false, stdout: '', stderr: 'Broken pipe' } : ok('');
   };
-  return { run, cmuxCalls, procs };
+  return { run, cmuxCalls, helpCalls, procs };
 }
 
 test('cmux: env parse, live surface scan, tree info only by the surface\'s own UUID', () => {
@@ -1497,5 +1507,193 @@ test('wake without --session and nothing parked: says so, exit 1, no list', asyn
   finally { process.stdout.write = orig; }
   assert.equal(code, 1);
   assert.match(out.join(''), /Nothing is snoozed/);
+  fs.rmSync(home, { recursive: true });
+});
+
+// ---------- 0.4.0 cmux native Agent Hibernation ----------
+import { hibernateSupport, parseHibernateResult, HIBERNATE_CODES } from '../src/terminals/cmux.js';
+import { cmuxPlan, HIBERNATE_METHOD } from '../src/park.js';
+import { wakeHibernated } from '../src/wake.js';
+
+// A verified cmux tab A on ttys050: tab shell 900, idle claude 73305 carrying surface A. Another real tab B runs claude 68950.
+function hibWorld({ hib = NEW_CMUX_HELP, onHib } = {}) {
+  const procs = [
+    { pid: 900, tty: 'ttys050', stat: 'Ss', comm: '-zsh' }, { pid: 73305, ppid: 900, tty: 'ttys050', stat: 'S+', comm: 'claude', surf: SA },
+    { pid: 800, tty: 'ttys041', stat: 'Ss', comm: '-zsh' }, { pid: 68950, ppid: 800, tty: 'ttys041', stat: 'S+', comm: 'claude', surf: SB },
+  ];
+  let killed = false;
+  const w = cmuxWorld(procs, { hib, onHib: (args) => {
+    const r = onHib(args);
+    if (r.ok && args.includes('hibernate')) { killed = true; procs.splice(procs.findIndex((p) => p.pid === 73305), 1); }
+    return r;
+  } });
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'snz-hib-'));
+  const env = { AGENT_SNOOZE_HOME: home, AGENT_SNOOZE_CMUX: '/fake/cmux', AGENT_SNOOZE_CMUX_SESSION_FILE: path.join(home, 'none'), CMUX_SURFACE_ID: 'EEEEEEEE-0000-4000-8000-000000000009', PATH: '' };
+  const pane = { connector: 'cmux', id: SA, tty: '/dev/ttys050', shellPid: 900, label: 'SNZ-HIB', tabName: 'SNZ-HIB' };
+  const c = { session: { agent: 'claude', pid: 73305, sessionId: '9f09bdf4-e583-40b8-a6be-0e7bda11233b', tty: '/dev/ttys050', cwd: '/t' }, pane,
+    adapter: { resumeCommand: (s) => ({ argv: ['claude', '--resume', s.sessionId], cwd: '/t' }), recheck: () => null }, idle: 4.2, memMb: 300 };
+  const logs = [], closes = [], ttyWrites = [];
+  const opts = { procs: new Map(), env, log: (l) => logs.push(l), run: w.run, isAlive: (pid) => pid === 73305 ? !killed : true,
+    close: (pid) => { closes.push(pid); return { ok: true, ms: 0 }; }, sleep: () => {}, waitMs: 0, stableMs: 0, writeTty: (d) => { ttyWrites.push(d); return true; } };
+  return { w, env, home, pane, c, logs, closes, ttyWrites, opts, procs };
+}
+const hibOk = () => ({ ok: true, stdout: JSON.stringify({ surface_id: SA, hibernated: true }) + '\n', stderr: '' });
+
+test('cmux hibernate support: read from offline --help; old cmux (0.64.13) has none; opt-out env', () => {
+  assert.deepEqual(hibernateSupport({ run: cmuxWorld([], { hib: NEW_CMUX_HELP }).run, env: { AGENT_SNOOZE_CMUX: '/c' } }), { hibernate: ['agent', 'hibernate'], wake: ['agent', 'wake'] });
+  assert.equal(hibernateSupport({ run: cmuxWorld([]).run, env: { AGENT_SNOOZE_CMUX: '/c' } }), null, 'old cmux');
+  // only the agent-hibernation form knows hibernate|wake
+  const only = cmuxWorld([], { hib: { agent: "Unknown command 'agent'.", hib: NEW_CMUX_HELP.hib } });
+  assert.deepEqual(hibernateSupport({ run: only.run, env: { AGENT_SNOOZE_CMUX: '/c' } }).hibernate, ['agent-hibernation', 'hibernate']);
+  assert.equal(hibernateSupport({ run: cmuxWorld([], { hib: NEW_CMUX_HELP }).run, env: { AGENT_SNOOZE_CMUX: '/c', AGENT_SNOOZE_CMUX_NO_HIBERNATE: '1' } }), null);
+});
+
+test('parseHibernateResult: success JSON / plain OK; every refusal code is reported, never success', () => {
+  assert.deepEqual(parseHibernateResult(hibOk()), { ok: true });
+  assert.deepEqual(parseHibernateResult({ ok: true, stdout: JSON.stringify({ ok: true, result: { hibernated: true } }), stderr: '' }), { ok: true });
+  assert.deepEqual(parseHibernateResult({ ok: true, stdout: `OK hibernated ${SA}\n`, stderr: '' }), { ok: true });
+  assert.deepEqual(parseHibernateResult({ ok: true, stdout: JSON.stringify({ woke: true }), stderr: '' }, 'wake'), { ok: true });
+  assert.equal(parseHibernateResult({ ok: true, stdout: JSON.stringify({ hibernated: false }), stderr: '' }).ok, false);
+  assert.equal(parseHibernateResult({ ok: false, stdout: JSON.stringify({ hibernated: true }), stderr: 'x' }).ok, false, 'non-zero exit is never success');
+  const r = parseHibernateResult({ ok: false, stdout: '', stderr: 'Error: visible: This agent is on screen. Switch away from it first.\n' });
+  assert.equal(r.code, 'visible'); assert.match(r.reason, /on screen/);
+  const j = parseHibernateResult({ ok: false, stdout: JSON.stringify({ ok: false, error: { code: 'agent_busy', message: 'This agent is working or waiting for input.' } }), stderr: '' });
+  assert.equal(j.code, 'agent_busy'); assert.equal(j.reason, 'agent_busy: This agent is working or waiting for input.');
+  assert.equal(parseHibernateResult({ ok: false, stdout: '', stderr: '' }).code, null);
+});
+
+test('cmux hibernate --apply: success -> cmux kills it (we never do), record method cmux-hibernate, nothing typed/renamed/cleared', () => {
+  const t = hibWorld({ onHib: () => hibOk() });
+  assert.deepEqual(cmuxPlan(t.c.session, t.pane, { run: t.w.run, env: t.env }), { mode: 'hibernate' });
+  const res = snoozeOne(t.c, t.opts);
+  assert.equal(res.ok, true, t.logs.join('\n')); assert.equal(res.method, HIBERNATE_METHOD);
+  assert.deepEqual(t.closes, [], 'agent-snooze sent no signal');
+  assert.deepEqual(t.w.cmuxCalls, [['agent', 'hibernate', SA, '--json']], 'one cmux call: hibernate the verified surface UUID');
+  assert.deepEqual(t.ttyWrites, [], 'no tty message');
+  assert.ok(t.logs.some((l) => /^HIBERNATED \(cmux native\) claude pid 73305 /.test(l)), t.logs.join('\n'));
+  const rec = findParked('9f09bdf4', t.env);
+  assert.equal(rec.method, 'cmux-hibernate'); assert.equal(rec.surface, SA); assert.equal(rec.pane.id, SA); assert.equal(rec.tabName, 'SNZ-HIB');
+  assert.equal(publicRecord(rec).method, 'cmux-hibernate');
+  fs.rmSync(t.home, { recursive: true });
+});
+
+test('cmux hibernate refusal: each reason logged as SKIP, never killed, no record, no fallback', () => {
+  const msgs = { visible: 'This agent is on screen. Switch away from it first.', agent_busy: 'This agent is working or waiting for input.',
+    unconfirmed_input: 'This agent has typed input it has not received yet.', not_restorable: 'This terminal has no agent that cmux can resume the way it was started.',
+    lifecycle_unknown: "cmux can't tell whether this agent is idle, so it was left running.", recently_active: 'This agent was active a moment ago.',
+    process_scope_unsafe: 'This terminal is running other work, such as background jobs, that hibernation would stop.', teardown_refused: 'The agent changed.',
+    already_hibernated: 'This agent is already hibernated.', not_running: 'This terminal is not running.', teardown_in_progress: 'already being hibernated', surface_not_found: 'No terminal matches that surface.' };
+  for (const code of HIBERNATE_CODES.filter((c) => msgs[c])) {
+    for (const shape of ['stderr', 'json']) {
+      const t = hibWorld({ onHib: () => (shape === 'json'
+        ? { ok: false, stdout: JSON.stringify({ ok: false, error: { code, message: msgs[code] } }), stderr: '' }
+        : { ok: false, stdout: '', stderr: `Error: ${code}: ${msgs[code]}\n` }) });
+      const res = snoozeOne(t.c, t.opts);
+      assert.equal(res.ok, false); assert.equal(res.refused, true); assert.equal(res.code, code);
+      assert.deepEqual(t.closes, [], `${code}: never killed`);
+      assert.deepEqual(t.w.cmuxCalls, [['agent', 'hibernate', SA, '--json']], `${code}: no binding clear, no typing`);
+      assert.deepEqual(t.ttyWrites, []);
+      const line = t.logs.find((l) => l.startsWith('SKIP: cmux refused hibernate: '));
+      assert.ok(line && line.includes(code) && line.includes(msgs[code]), `${code} (${shape}): ${t.logs.join(' | ')}`);
+      assert.equal(findParked('9f09bdf4', t.env), null, 'no record');
+      fs.rmSync(t.home, { recursive: true });
+    }
+  }
+});
+
+test('cmux hibernate: unverified tab (wrong surface / tab off the list) -> SKIP, no cmux call, never killed', () => {
+  const t = hibWorld({ onHib: () => { throw new Error('must not be called'); } });
+  for (const pane of [{ ...t.pane, id: SB }, { ...t.pane, tty: '/dev/ttys041' }, null]) {
+    t.logs.length = 0;
+    const res = snoozeOne({ ...t.c, pane }, t.opts);
+    assert.equal(res.ok, false); assert.equal(res.skipped, true);
+    assert.ok(t.logs.some((l) => /^SKIP claude pid 73305 .*not killing/.test(l)), t.logs.join('\n'));
+  }
+  assert.deepEqual(t.closes, []); assert.deepEqual(t.w.cmuxCalls, []); assert.deepEqual(t.ttyWrites, []);
+  // outside cmux (connector unavailable, no pane): skip with the "run from a cmux tab" hint
+  const { CMUX_SURFACE_ID, ...outside } = t.env;
+  const p = cmuxPlan(t.c.session, null, { run: t.w.run, env: outside });
+  assert.equal(p.mode, 'skip'); assert.match(p.why, /run agent-snooze from a cmux tab/);
+  // tmux started from a cmux tab: the tmux pane keeps the classic path
+  assert.equal(cmuxPlan(t.c.session, { connector: 'tmux', id: '%3', tty: '/dev/ttys050' }, { run: t.w.run, env: t.env }), null);
+  fs.rmSync(t.home, { recursive: true });
+});
+
+test('old cmux without `agent hibernate`: classic fallback (binding cleared, then kill + wait line), even for a hooked shell', () => {
+  const t = hibWorld({ hib: null, onHib: () => { throw new Error('no hibernate on old cmux'); } });
+  assert.equal(cmuxPlan(t.c.session, t.pane, { run: t.w.run, env: t.env }), null);
+  const killW = { ...t.opts, close: (pid) => { t.closes.push(pid); t.procs.splice(t.procs.findIndex((p) => p.pid === 73305), 1); t.procs[0].stat = 'Ss+'; return { ok: true, ms: 0 }; }, isAlive: (pid) => !t.closes.includes(pid) };
+  const res = snoozeOne(t.c, killW);
+  assert.equal(res.ok, true, t.logs.join('\n')); assert.equal(res.method, 'cmux');
+  assert.deepEqual(t.closes, [73305]);
+  assert.deepEqual(t.w.cmuxCalls.map((a) => a[0]), ['surface', 'send', 'send-key'], 'clear binding, type, Enter');
+  assert.equal(findParked('9f09bdf4', t.env).method, 'cmux');
+  fs.rmSync(t.home, { recursive: true });
+  // the fix: with the shell hook (method hook) the binding is cleared too
+  const h = hibWorld({ hib: null, onHib: () => { throw new Error('x'); } });
+  const hooks = path.join(h.home, 'hooks'); fs.mkdirSync(hooks, { recursive: true });
+  fs.writeFileSync(path.join(hooks, 'ttys050'), '900 v2\n');
+  const procMap = new Map([[900, { pid: 900, ppid: 1, tty: '/dev/ttys050', name: 'zsh' }], [73305, { pid: 73305, ppid: 900, tty: '/dev/ttys050', name: 'claude' }]]);
+  const r2 = snoozeOne(h.c, { ...h.opts, procs: procMap, isAlive: (pid) => !h.closes.includes(pid) });
+  assert.equal(r2.ok, true, h.logs.join('\n')); assert.equal(r2.method, 'hook');
+  assert.deepEqual(h.w.cmuxCalls.map((a) => a.slice(0, 3)), [['surface', 'resume', 'clear']], 'binding cleared for a hooked cmux shell; nothing typed');
+  fs.rmSync(h.home, { recursive: true });
+});
+
+test('cmux hibernate dry run: CLI line WOULD-HIBERNATE (cmux native) with the tab; nothing called but --help', () => {
+  const t = hibWorld({ onHib: () => { throw new Error('dry run must not hibernate'); } });
+  assert.deepEqual(cmuxPlan(t.c.session, t.pane, { run: t.w.run, env: t.env }), { mode: 'hibernate' });
+  assert.deepEqual(t.w.cmuxCalls, []);
+  fs.rmSync(t.home, { recursive: true });
+});
+
+test('wake a cmux-hibernated record: asks cmux to wake the surface, clears the record once the session runs; never starts the agent itself', async () => {
+  const { wake } = await import('../src/wake.js');
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'snz-hw-'));
+  const env = { AGENT_SNOOZE_HOME: home, CMUX_SURFACE_ID: 'EEEEEEEE-0000-4000-8000-000000000009' };
+  const rec = { agent: 'claude', sessionId: ID1, cwd: '/t', resume: { argv: ['claude', '--resume', ID1], cwd: '/t' }, label: 'SNZ-HIB', tabName: 'SNZ-HIB',
+    surface: SA, pane: { connector: 'cmux', id: SA }, tty: '/dev/ttys050', method: 'cmux-hibernate', parkedAt: new Date().toISOString(), idleDays: 4 };
+  const said = [], logs = [];
+  const base = { env, say: (m) => said.push(m), log: (l) => logs.push(l), sleep: () => {}, waitMs: 3, stepMs: 1 };
+  // success: cmux woke it, the session shows up running
+  writeParked(rec, env);
+  let calls = [], running = false;
+  const conn = { wake: (id) => { calls.push(id); running = true; return { ok: true }; } };
+  assert.equal(wakeHibernated(rec, { ...base, conn, isRunning: () => running }), 0);
+  assert.deepEqual(calls, [SA]); assert.equal(findParked(ID1, env), null);
+  assert.match(said.at(-1), /Woke SNZ-HIB in its cmux tab/);
+  // surface gone (cmux restarted): tells the user to open the tab; record kept
+  writeParked(rec, env);
+  const gone = { wake: () => ({ ok: false, code: 'surface_not_found', reason: 'surface_not_found: No terminal matches that surface.' }) };
+  assert.equal(wakeHibernated(rec, { ...base, conn: gone, isRunning: () => false }), 1);
+  assert.match(said.at(-1), /Open its tab in cmux/); assert.match(said.at(-1), /resumes it on visit/);
+  assert.ok(findParked(ID1, env), 'record kept');
+  // outside cmux: no cmux call
+  let called = false;
+  const { CMUX_SURFACE_ID, ...out } = env;
+  assert.equal(wakeHibernated(rec, { ...base, env: out, conn: { wake: () => { called = true; } }, isRunning: () => false }), 1);
+  assert.equal(called, false); assert.match(said.at(-1), /resumes it on visit/);
+  // through `wake --session`: routed to cmux, never spawns claude; --dismiss only forgets the record
+  let routed = null;
+  assert.equal(await wake({ session: ID1, env, log: () => {}, hib: (r) => { routed = r.sessionId; return 0; } }), 0);
+  assert.equal(routed, ID1);
+  assert.equal(await wake({ session: ID1, env, log: () => {}, lazy: true }), 1, 'the shell hook never types for cmux-hibernated records');
+  const orig = process.stdout.write.bind(process.stdout); process.stdout.write = () => true;
+  try { assert.equal(await wake({ session: ID1, env, dismiss: true, log: () => {} }), 0); } finally { process.stdout.write = orig; }
+  assert.equal(findParked(ID1, env), null);
+  fs.rmSync(home, { recursive: true });
+});
+
+test('repark never types into cmux tabs for cmux-hibernated records', () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'snz-hr-'));
+  const env = { AGENT_SNOOZE_HOME: home, AGENT_SNOOZE_CMUX: '/fake/cmux', PATH: '' };
+  const w = cmuxWorld([{ pid: 900, tty: 'ttys050', stat: 'Ss+', comm: '-zsh' }], { hib: NEW_CMUX_HELP });
+  const rec = { agent: 'claude', sessionId: ID1, cwd: '/t', resume: { argv: ['claude'], cwd: '/t' }, label: 'SNZ-HIB', surface: SA,
+    pane: { connector: 'cmux', id: SA, label: 'SNZ-HIB' }, method: 'cmux-hibernate', parkedAt: new Date().toISOString() };
+  const logs = [];
+  const r = reparkRun({ records: [rec], panes: [{ connector: 'cmux', id: SA, tty: '/dev/ttys050', shellPid: 900, label: 'SNZ-HIB', cwd: '/t' }],
+    procs: new Map(), env, run: w.run, log: (l) => logs.push(l), apply: true, boot: 0, gate: { stableMs: 0, sleep: () => {} } });
+  assert.equal(r.done, 0); assert.deepEqual(w.cmuxCalls, []);
+  assert.ok(logs.some((l) => /hibernated by cmux; open its tab/.test(l)), logs.join('\n'));
   fs.rmSync(home, { recursive: true });
 });

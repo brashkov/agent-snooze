@@ -10,7 +10,8 @@
 // (same boot, same pane, same shell pid) is left alone.
 import fs from 'node:fs';
 import { connectorFor } from './terminals/index.js';
-import { wakeTypedLine, shellKind, markPane, typeGate, paneCheck } from './park.js';
+import { wakeTypedLine, shellKind, markPane, typeGate, paneCheck, HIBERNATE_METHOD } from './park.js';
+import { hibernateSupport } from './terminals/cmux.js';
 import { writeParked, shownAtMs, bootTimeMs } from './state.js';
 import { sleepMs } from './proc.js';
 
@@ -63,10 +64,16 @@ export function alreadyShowing(rec, pane, boot) {
  * @param panes   every pane from listAllPanes (cwd filled where known)
  */
 export function repark({ records, panes, procs, env, run, log, apply = false, selfTty = null, boot = bootTimeMs(), force = false, gate = {} }) {
-  const typeable = panes.filter((p) => connectorFor(p)?.canType && !(selfTty && p.tty === selfTty));
   const ctx = { run, env };
+  // 0.4.0: cmux with native hibernation owns its tabs (placeholder + resume on visit): never type into cmux tabs then.
+  // The cmux matching below only serves old cmux versions (the 0.3.x kill + wait-line fallback).
+  const cmuxNative = panes.some((p) => p.connector === 'cmux') || records.some((r) => r.pane?.connector === 'cmux')
+    ? !!hibernateSupport(ctx) : false;
+  const typeable = panes.filter((p) => connectorFor(p)?.canType && !(selfTty && p.tty === selfTty) && !(cmuxNative && p.connector === 'cmux'));
   let done = 0, would = 0;
-  for (const m of matchRecords(records, typeable)) {
+  const hib = records.filter((r) => r.method === HIBERNATE_METHOD);
+  for (const rec of hib) log(`SKIP ${rec.agent} ${rec.sessionId.slice(0, 8)} "${rec.label}": hibernated by cmux; open its tab in cmux to resume`);
+  for (const m of matchRecords(records.filter((r) => r.method !== HIBERNATE_METHOD), typeable)) {
     const { rec, pane } = m;
     const tag = `${rec.agent} ${rec.sessionId.slice(0, 8)} "${rec.label}"`;
     if (!pane) { log(`SKIP ${tag}: ${m.reason}`); continue; }

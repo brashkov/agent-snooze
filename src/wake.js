@@ -5,9 +5,46 @@ import readline from 'node:readline';
 import { spawnSync, execFileSync } from 'node:child_process';
 import { readProcs } from './proc.js';
 import { normTty } from './tty.js';
-import { q, fishQ, wakeTypedLine, unmarkPane } from './park.js';
+import { q, fishQ, wakeTypedLine, unmarkPane, HIBERNATE_METHOD } from './park.js';
 import { removeParked, findParked, findByTty, listParked } from './state.js';
-import { run } from './proc.js';
+import { run, sleepMs } from './proc.js';
+import { AGENTS } from './agents/index.js';
+import cmux, { insideCmux } from './terminals/cmux.js';
+
+export { HIBERNATE_METHOD };
+/** Is this record's session running again (any tab)? */
+export function sessionRunning(rec, { env = process.env } = {}) {
+  const procs = readProcs();
+  return AGENTS.some((a) => { try { return a.listSessions({ run, env, procs }).some((s) => s.agent === rec.agent && s.sessionId === rec.sessionId); } catch { return false; } });
+}
+
+/**
+ * Wake a record cmux hibernated (0.4.0): cmux owns it. Ask cmux to wake that tab in place; never start the agent here
+ * (cmux would resume it too on the next tab visit: two copies of one conversation).
+ * Clears the record once the session runs again.
+ */
+export function wakeHibernated(rec, { env = process.env, say, log, conn = cmux, isRunning = sessionRunning, sleep = sleepMs, waitMs = 30_000, stepMs = 1000 } = {}) {
+  const tag = `${rec.agent} ${rec.sessionId}`;
+  const visit = `Open its tab in cmux ("${rec.tabName || rec.label}"); cmux resumes it on visit (or press Resume on the placeholder).`;
+  if (isRunning(rec, { env })) { removeParked(rec, env); log(`WAKE ${tag}: already running again`); say(`${rec.label} is already running again.`); return 0; }
+  if (!insideCmux(env)) { say(`${rec.label} was hibernated by cmux. ${visit}\n(agent-snooze can ask cmux to wake it only from a cmux tab.)`); return 1; }
+  const r = conn.wake(rec.surface || rec.pane?.id, { run, env });
+  if (!r.ok) {
+    if (r.code === 'not_hibernated' && isRunning(rec, { env })) { removeParked(rec, env); say(`${rec.label} is already running again.`); return 0; }
+    log(`WAKE-REFUSED ${tag}: ${r.reason}`);
+    const gone = r.code === 'surface_not_found';
+    say(`cmux did not wake ${rec.label}: ${r.reason}.\n${gone ? 'That tab id is not in this cmux session (cmux may have restarted). ' : ''}${visit}`
+      + `\nAfter it runs, the record clears by itself. Or resume by hand in any tab: ${resumeLine(rec)}`);
+    return 1;
+  }
+  for (let t = 0; t <= waitMs; t += stepMs) {
+    if (isRunning(rec, { env })) { removeParked(rec, env); log(`WAKE ${tag} (cmux native, tab ${rec.surface})`); say(`Woke ${rec.label} in its cmux tab (same session).`); return 0; }
+    sleep(stepMs);
+  }
+  log(`WAKE ${tag}: cmux accepted the wake, session not seen running yet`);
+  say(`cmux is resuming ${rec.label} in its tab; the record clears once it runs (agent-snooze parked).`);
+  return 0;
+}
 
 /** This process's controlling terminal. */
 export function currentTty(procs = readProcs()) {
@@ -36,7 +73,7 @@ const tildify = (p, home = os.homedir()) => (p && home && (p === home || p.start
 
 /** The numbered pick-list text (one line per record). */
 export function pickList(records, { now = Date.now(), home = os.homedir() } = {}) {
-  return records.map((r, i) => `  ${i + 1}) ${clean(r.agent)}  "${clean(r.label)}"  ${clean(tildify(r.cwd, home))}  idle ${idleNow(r, now)}d  (${r.sessionId.slice(0, 8)})`).join('\n');
+  return records.map((r, i) => `  ${i + 1}) ${clean(r.agent)}  "${clean(r.label)}"  ${clean(tildify(r.cwd, home))}  idle ${idleNow(r, now)}d  (${r.sessionId.slice(0, 8)})${r.method === HIBERNATE_METHOD ? '  [cmux hibernated]' : ''}`).join('\n');
 }
 
 /**
@@ -71,7 +108,7 @@ export const resumeLine = (rec, shell = 'posix') => {
  * emit=true: talk to the user on stderr and print only the resume line on stdout, for `eval "$(... wake --emit)"`.
  * The agent then runs as the shell's own child, with no Node process left in between.
  */
-export async function wake({ tty = null, session = null, dismiss = false, now = false, emit = false, lazy = false, shell = 'posix', env = process.env, log, pick = pickRecord, boot }) {
+export async function wake({ tty = null, session = null, dismiss = false, now = false, emit = false, lazy = false, shell = 'posix', env = process.env, log, pick = pickRecord, boot, hib = null }) {
   const say = (m) => (emit ? process.stderr : process.stdout).write(m + '\n');
   // --session (typed by 0.2+ and by repark) names the record. Without it, this terminal's tty counts only when the
   // record was parked after the last boot in this same terminal (cmux reuses ttys and renumbers tabs on restart).
@@ -85,6 +122,12 @@ export async function wake({ tty = null, session = null, dismiss = false, now = 
     rec = await pick(all, { output: emit ? process.stderr : process.stdout, why: `Nothing snoozed in this terminal${dev ? ` (${dev})` : ''} that it can prove` });
     if (!rec) return 1;
     now = true; // the person just chose it
+  }
+  // cmux owns hibernated tabs: wake them through cmux, never by starting the agent here.
+  if (rec.method === HIBERNATE_METHOD) {
+    if (lazy) return 1;
+    if (dismiss) { removeParked(rec, env); log(`DISMISS ${rec.agent} ${rec.sessionId} (cmux hibernated)`); say(`Forgot it here. cmux still holds it hibernated: open its tab in cmux to resume.`); return 0; }
+    return (hib || wakeHibernated)(rec, { env, say, log });
   }
   const where = dev || rec.tty || 'its tab';
   const done = () => { removeParked(rec, env); unmarkPane(rec, { run, env }); };
