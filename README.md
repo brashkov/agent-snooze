@@ -136,7 +136,7 @@ Each entry of `parked --json` has `agent`, `sessionId`, `cwd`, `label`, `connect
 | Terminal.app | Full | macOS asks once for Automation permission |
 | Kitty | Full | Needs remote control, see below |
 | WezTerm | Full | Uses the running GUI's socket |
-| cmux | Full | Run from a cmux tab (cmux only accepts commands from its own tabs); `AGENT_SNOOZE_DISABLE_CMUX=1` turns it off |
+| cmux | Experimental | Opt in with `AGENT_SNOOZE_EXPERIMENTAL_CMUX=1` and run from a cmux tab. Off by default while a tab-matching bug is fixed |
 | Anything else | Fallback | 💤 message in the tab, then run `agent-snooze wake` |
 
 "Full" means the 💤 prompt appears in the tab by itself and Enter resumes.
@@ -194,7 +194,8 @@ The check before each prompt is a plain file test. It starts no process.
 |---|---|
 | `AGENT_SNOOZE_HOME` | State folder (default `~/.agent-snooze`) |
 | `AGENT_SNOOZE_KITTY_SOCKET` | Kitty remote-control socket |
-| `AGENT_SNOOZE_DISABLE_CMUX=1` | Turn the cmux connector off (it is on by default) |
+| `AGENT_SNOOZE_EXPERIMENTAL_CMUX=1` | Turn the cmux connector on (off by default since 0.3.1) |
+| `AGENT_SNOOZE_DISABLE_CMUX=1` | Force the cmux connector off |
 | `AGENT_SNOOZE_TMUX`, `AGENT_SNOOZE_HERDR`, `AGENT_SNOOZE_HERDR_APP` | Paths to `tmux`, `herdr-core`, `herdr-app` |
 
 ## Running it on a schedule

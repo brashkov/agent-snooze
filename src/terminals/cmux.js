@@ -2,7 +2,7 @@
 //   cmux tree --json                                -> tabs/surfaces; each terminal surface carries its tty
 //   cmux send --surface X <text>  +  cmux send-key --surface X enter
 //
-// On by default since 0.3.0 (verified live 2026-12-09). Opt out with AGENT_SNOOZE_DISABLE_CMUX=1.
+// Opt-in again since 0.3.1 (AGENT_SNOOZE_EXPERIMENTAL_CMUX=1): 0.3.0 could map a session to the wrong cmux tab.
 // Socket limit: cmux's socket defaults to mode "cmuxOnly": only processes spawned INSIDE a cmux terminal may
 // connect. From anywhere else (launchd, cron, another terminal) every call fails with "Broken pipe". So:
 //   - available() is true only when running inside cmux (CMUX_SURFACE_ID or CMUX_WORKSPACE_ID set) or when the
@@ -91,7 +91,8 @@ export default {
   available({ run = defaultRun, env = process.env } = {}) {
     if (!bin(env)) return false;
     if (env.AGENT_SNOOZE_DISABLE_CMUX === '1') return false;
-    if (insideCmux(env)) return true;
+    // 0.3.1: back to opt-in. 0.3.0 matched a session to the WRONG cmux tab (stale tty->tab mapping). Until fixed: AGENT_SNOOZE_EXPERIMENTAL_CMUX=1.
+    if (insideCmux(env)) return env.AGENT_SNOOZE_EXPERIMENTAL_CMUX === '1';
     if (!hinted && run('pgrep', ['-x', 'cmux'], { env }).ok) { hinted = true; makeLogger({ mode: 'WARN', env })(HINT); }
     return false;
   },

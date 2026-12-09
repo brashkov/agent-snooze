@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.3.1
+
+- cmux is opt-in again (`AGENT_SNOOZE_EXPERIMENTAL_CMUX=1`): in a live test 0.3.0 matched a session to the wrong cmux tab. Fix in progress.
+
 ## 0.3.0
 
 - cmux is on by default (verified live: snooze, no relaunch, 💤 tab name, Enter resumes the same session). Opt out with `AGENT_SNOOZE_DISABLE_CMUX=1`; `AGENT_SNOOZE_EXPERIMENTAL_CMUX` is gone. Run from a cmux tab: from anywhere else cmux refuses the connection, so agent-snooze logs one hint and uses the TTY message.
