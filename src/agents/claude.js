@@ -70,6 +70,9 @@ export default {
     return null;
   },
 
+  /** The agent itself says it is idle (pidfile status). CPU then only counts when sustained. */
+  statusIdle(session) { return session.status === 'idle'; },
+
   /** Re-read the pidfile right before acting: same session, still idle. */
   recheck(session) {
     try {

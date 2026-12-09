@@ -5,6 +5,8 @@
 //   listSessions({ procs, env }) -> [{ agent, pid, sessionId, cwd, status, tty, ... }]
 //   lastActivity(session)        -> { ms, source } | null   (newest message time)
 //   busyReason(session)          -> string | null           (agent-specific busy signal)
+//   statusIdle(session)          -> bool                    (optional: the agent's own status says idle;
+//                                                            then CPU only counts when sustained)
 //   recheck(session)             -> string | null           (re-validate right before closing)
 //   resumeCommand(session)       -> { argv: [...], cwd }
 //

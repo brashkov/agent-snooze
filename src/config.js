@@ -5,7 +5,14 @@ import path from 'node:path';
 export const DEFAULT_DAYS = 3;
 export const CLOSE_TIMEOUT_MS = 60_000;
 export const SHELL_WAIT_MS = 10_000;
+// Busy by CPU. ps %cpu is a decaying average and jumps around (one idle session read 4, 3, 42, 4, 2).
+// No idle status from the agent: one ps reading over BUSY_CPU_PERCENT is busy (conservative).
+// The agent itself says idle: busy only when CPU stays over SUSTAINED_CPU_PERCENT in every one of
+// CPU_SAMPLES fresh samples, CPU_SAMPLE_MS apart.
 export const BUSY_CPU_PERCENT = 5;
+export const SUSTAINED_CPU_PERCENT = 20;
+export const CPU_SAMPLES = 3;
+export const CPU_SAMPLE_MS = 1000;
 export const SHELLS = ['zsh', 'bash', 'fish', 'sh', 'dash', 'ksh', 'tcsh', 'nu'];
 
 export function stateDir(env = process.env) {

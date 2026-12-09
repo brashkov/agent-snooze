@@ -7,6 +7,10 @@ import { SHELLS } from '../config.js';
 import { which } from './which.js';
 
 const bin = (env) => env.AGENT_SNOOZE_HERDR || which('herdr-core', ['~/.local/bin'], env);
+// The desktop app's CLI. Tab names live in the app (not in herdr-core, whose labels are never shown),
+// so the 💤 tab mark goes through `herdr-app do tab.rename`.
+const appBin = (env) => env.AGENT_SNOOZE_HERDR_APP || which('herdr-app', ['~/.local/bin'], env);
+export const ZZ = '💤 ';
 
 // Inside a Herdr terminal these make `send` wrap text in an <hc from=..> tag. Plain typing needs them gone.
 function plainEnv(env) {
@@ -41,9 +45,27 @@ export function herdrPaneFromGet(json, procs) {
     foregroundPid: fg?.pid ?? null,
     current: fg ? prog(fg.argv) : null,
     tty,
+    cwd: fg?.cwd || d.cwd || null,
+    tabId: d.labels?.['herdr.tab'] || null,
     label: d.labels?.where || d.title || d.address,
     busy: st && !['idle', 'done'].includes(st) ? `herdr status "${st}"` : null,
   };
+}
+
+/** Tabs from `herdr-app ls` (JSON): [{ id, name, terminals: [address...] }]. */
+export function parseAppTabs(json) {
+  let j;
+  try { j = typeof json === 'string' ? JSON.parse(json) : json; } catch { return []; }
+  return (j?.spaces || []).flatMap((sp) => (sp.tabs || []).map((t) => ({ id: t.id, name: t.name ?? null, terminals: (t.terminals || []).map((x) => x.terminal) })));
+}
+function appTabs(run, env) {
+  const a = appBin(env);
+  if (!a) return null;
+  const r = run(a, ['ls'], { env, timeout: 10_000 });
+  return r.ok ? parseAppTabs(r.stdout) : null;
+}
+function renameTab(run, env, id, name) {
+  return run(appBin(env), ['do', 'tab.rename', '--id', id, '--name', name], { env, timeout: 10_000 }).ok;
 }
 
 function get(b, t, run, env) {
@@ -78,6 +100,33 @@ export default {
     try { d = JSON.parse(out); } catch { return false; }
     if (d.state !== 'live') return false;
     return !d.foreground || SHELLS.includes(prog(d.foreground.argv));
+  },
+
+  /**
+   * Prefix the pane's tab name with 💤 (only a named tab that holds just this terminal; an unnamed tab
+   * would need an empty name to restore, which makes the app ask the person). Returns the mark or null.
+   */
+  mark(pane, rec, { run = defaultRun, env = process.env } = {}) {
+    let tabId = pane.tabId;
+    if (!tabId) {
+      const out = get(bin(env), pane.id, run, env);
+      try { tabId = JSON.parse(out).labels?.['herdr.tab']; } catch { return null; }
+    }
+    const tab = tabId && appTabs(run, env)?.find((t) => t.id === tabId);
+    if (!tab || !tab.name || tab.terminals.length !== 1 || tab.terminals[0] !== pane.id) return null;
+    const orig = tab.name.startsWith(ZZ) ? tab.name.slice(ZZ.length) : tab.name;
+    if (!orig) return null;
+    const shown = ZZ + orig;
+    if (tab.name !== shown && !renameTab(run, env, tabId, shown)) return null;
+    return { kind: 'herdr-tab', tabId, orig, shown };
+  },
+
+  /** Restore the tab name, unless someone renamed it meanwhile. */
+  unmark(paneRef, mark, { run = defaultRun, env = process.env } = {}) {
+    if (mark?.kind !== 'herdr-tab') return false;
+    const tab = appTabs(run, env)?.find((t) => t.id === mark.tabId);
+    if (!tab || tab.name !== mark.shown) return false;
+    return renameTab(run, env, mark.tabId, mark.orig);
   },
 
   typeLine(pane, text, { run = defaultRun, env = process.env } = {}) {

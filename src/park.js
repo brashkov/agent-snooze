@@ -1,17 +1,19 @@
-// Parked state lives per TTY in <state>/parked/<ttykey>.json.
+// Parked state: one record per session in <state>/parked/<agent>-<sessionId>.json (see state.js).
 // Three ways to show the wake prompt, best first:
 //   1. hook: the shell has `agent-snooze init` loaded; its next prompt runs `agent-snooze wake`
 //   2. connector: type the wake command into the pane (Herdr, tmux, ...)
 //   3. tty: write a 💤 message to the tty; the user runs `agent-snooze wake`
 import fs from 'node:fs';
 import path from 'node:path';
-import { parkedDir, hooksDir, SHELL_WAIT_MS } from './config.js';
+import { hooksDir, SHELL_WAIT_MS } from './config.js';
 import { ttyKey, writeToTty } from './tty.js';
 import { ancestors, alive, sleepMs, waitFor } from './proc.js';
 import { closeProcess } from './close.js';
 import { connectorFor } from './terminals/index.js';
 import { selfCommand } from './invoke.js';
+import { writeParked, removeParked, recordKey, hookParkedFile } from './state.js';
 
+export { writeParked, removeParked, listParked, findParked, findByTty, parkedFile, recordKey } from './state.js';
 export { BIN, selfCommand } from './invoke.js';
 export const q = (s) => `'${String(s).replace(/'/g, `'\\''`)}'`;
 /** Single-quote for fish: inside '...' only \\ and \' are special. */
@@ -49,38 +51,28 @@ export function sleepText(rec) {
  */
 export function wakeTypedLine(rec, kind = 'posix', cmd = selfCommand()) {
   const clear = '\\033[H\\033[2J\\033[3J%s\\n';
+  const sess = rec.agent && rec.sessionId ? ` --session ${safeArg(recordKey(rec), kind)}` : '';
   if (kind === 'fish') {
-    return `printf '${clear}' ${fishQ(sleepText(rec))}; read -l _snooze; eval (${cmd} wake --emit --now --shell fish)`;
+    return `printf '${clear}' ${fishQ(sleepText(rec))}; read -l _snooze; eval (${cmd} wake --emit --now${sess} --shell fish)`;
   }
-  return `printf '${clear}' ${q(sleepText(rec))}; read -r _; eval "$(${cmd} wake --emit --now)"`;
+  return `printf '${clear}' ${q(sleepText(rec))}; read -r _; eval "$(${cmd} wake --emit --now${sess})"`;
 }
+/** Bare when it is plainly safe (session ids are uuids), else quoted. */
+const safeArg = (s, kind) => (/^[\w.-]+$/.test(s) ? s : kind === 'fish' ? fishQ(s) : q(s));
 
-export function parkedFile(key, env) { return path.join(parkedDir(env), `${key}.json`); }
-
-export function writeParked(rec, env) {
-  const f = parkedFile(rec.ttyKey, env);
-  fs.mkdirSync(path.dirname(f), { recursive: true });
-  fs.writeFileSync(f + '.tmp', JSON.stringify(rec, null, 1));
-  fs.renameSync(f + '.tmp', f);
-}
-export function readParked(key, env) {
-  try { return JSON.parse(fs.readFileSync(parkedFile(key, env), 'utf8')); } catch { return null; }
-}
-export function removeParked(key, env) {
-  try { fs.unlinkSync(parkedFile(key, env)); } catch { /* already gone */ }
-}
-export function listParked(env) {
-  let files = [];
-  try { files = fs.readdirSync(parkedDir(env)).filter((f) => f.endsWith('.json')); } catch { return []; }
-  return files.map((f) => readParked(f.slice(0, -5), env)).filter(Boolean);
-}
-
-/** The hooked shell that owns this session's tty: marker pid alive, same tty, and a parent of the agent. */
+/**
+ * The hooked shell that owns this session's tty: marker pid alive, same tty, and a parent of the agent.
+ * Only shells running the v2 snippet (marker "<pid> v2") count: older snippets look for tty-keyed records.
+ */
 export function hookShellFor(session, procs, env) {
   const key = ttyKey(session.tty);
   if (!key) return null;
   let pid;
-  try { pid = Number(fs.readFileSync(path.join(hooksDir(env), key), 'utf8').trim()); } catch { return null; }
+  try {
+    const [p, ver] = fs.readFileSync(path.join(hooksDir(env), key), 'utf8').trim().split(/\s+/);
+    if (ver !== 'v2') return null;
+    pid = Number(p);
+  } catch { return null; }
   const row = procs.get(pid);
   if (!row || row.tty !== session.tty) return null;
   return ancestors(procs, session.pid).has(pid) ? pid : null;
@@ -96,6 +88,19 @@ function ttyMessage(rec) {
   return `\r\n\x1b[1m💤 ${rec.label} is asleep (idle ${rec.idleDays}d).\x1b[0m Run \x1b[1magent-snooze wake\x1b[0m to resume it.\r\n`;
 }
 
+/** Put a 💤 mark on the pane's tab title if the connector can. Returns the mark to store, or null. Never throws. */
+export function markPane(pane, rec, ctx, log) {
+  const conn = connectorFor(pane);
+  if (!conn?.mark) return null;
+  try { return conn.mark(pane, rec, ctx) || null; } catch (e) { log?.(`WARN tab mark failed: ${e.message}`); return null; }
+}
+/** Undo markPane (only if the title still shows our mark). Never throws. */
+export function unmarkPane(rec, ctx) {
+  if (!rec?.mark || !rec.pane) return;
+  const conn = connectorFor(rec.pane);
+  try { conn?.unmark?.(rec.pane, rec.mark, ctx); } catch { /* best effort */ }
+}
+
 /**
  * Snooze one evaluated candidate. Returns { ok, how, method, ms, freedMb } and logs every step.
  */
@@ -108,30 +113,32 @@ export function snooze(c, { procs, env = process.env, log, run, timeoutMs }) {
   const changed = adapter.recheck?.(session);
   if (changed) { log(`ABORT ${tag}: ${changed}`); return { ok: false }; }
 
-  const key = ttyKey(session.tty);
   const method = parkMethod(session, pane, procs, env);
   const resume = adapter.resumeCommand(session);
-  const rec = {
-    v: 1, ttyKey: key, tty: session.tty, agent: session.agent, sessionId: session.sessionId,
-    cwd: resume.cwd, resume, label: session.name || pane?.label || session.sessionId.slice(0, 8),
-    idleDays: Math.round(c.idle ?? 0), pid: session.pid, pane: pane ? { connector: pane.connector, id: pane.id } : null,
-    method, parkedAt: new Date().toISOString(),
+  let rec = {
+    v: 2, agent: session.agent, sessionId: session.sessionId, cwd: resume.cwd, resume,
+    label: session.name || pane?.label || session.sessionId.slice(0, 8),
+    idleDays: Math.round(c.idle ?? 0), pid: session.pid, tty: session.tty,
+    pane: pane ? { connector: pane.connector, id: pane.id, label: pane.label ?? null, shellPid: pane.shellPid ?? null } : null,
+    method, mark: null, parkedAt: new Date().toISOString(),
   };
   // Written before closing, so a hooked shell finds it on its very next prompt.
-  writeParked(rec, env);
+  rec = writeParked(rec, env);
+  const hookMarker = method === 'hook' ? hookParkedFile(session.tty, env) : null;
+  if (hookMarker) fs.writeFileSync(hookMarker, `${hookShellFor(session, procs, env)} ${recordKey(rec)}\n`);
 
   const closed = closeProcess(session.pid, { timeoutMs });
   if (!closed.ok) {
-    removeParked(key, env);
+    removeParked(rec, env);
     log(`FAIL ${tag}: still alive ${Math.round(closed.ms / 1000)}s after SIGTERM; left alone`);
     return { ok: false };
   }
   const slow = closed.ms > 5000 ? ` (slow exit ${Math.round(closed.ms / 1000)}s)` : '';
 
   let shown = method;
+  const ctx = { run, env };
   if (method !== 'hook' && method !== 'tty') {
     const conn = connectorFor(pane);
-    const ctx = { run, env };
     if (waitFor(() => conn.atShell(pane, ctx), SHELL_WAIT_MS)) {
       sleepMs(700); // let the shell draw its prompt
       const t = conn.typeLine(pane, wakeTypedLine(rec, shellKind(session, pane, procs)), ctx);
@@ -142,8 +149,9 @@ export function snooze(c, { procs, env = process.env, log, run, timeoutMs }) {
     }
   }
   if (shown === 'tty' && !writeToTty(session.tty, ttyMessage(rec))) log(`WARN ${tag}: could not write to ${session.tty}`);
-  if (shown !== method) writeParked({ ...rec, method: shown }, env);
+  const mark = pane ? markPane(pane, rec, ctx, log) : null;
+  if (shown !== method || mark) rec = writeParked({ ...rec, method: shown, mark }, env);
 
-  log(`SNOOZED ${tag} via SIGTERM${slow}, parked=${shown}, freed ~${c.memMb}MB, idle ${(c.idle ?? 0).toFixed(1)}d`);
+  log(`SNOOZED ${tag} via SIGTERM${slow}, parked=${shown}${mark ? ', tab marked 💤' : ''}, freed ~${c.memMb}MB, idle ${(c.idle ?? 0).toFixed(1)}d`);
   return { ok: true, method: shown, ms: closed.ms, freedMb: c.memMb };
 }

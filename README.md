@@ -76,12 +76,40 @@ DRY dry run: 2 of 3 would be snoozed (add --apply)
 
 1. **Find.** Read the process list, match each agent process to its session id (Claude's session files, Codex's open rollout file) and to the terminal tab that owns it.
 2. **Check idle.** Idle time is the timestamp of the newest message in the session transcript. File modification times are not used: they change for unrelated reasons.
-3. **Skip busy.** A session is left alone if the agent reports a turn in progress, a shell command is running under it, it is using CPU, or it is the session that started agent-snooze.
+3. **Skip busy.** A session is left alone if the agent reports a turn in progress, a shell command is running under it, it is using CPU (see [the busy rule](#the-busy-rule)), or it is the session that started agent-snooze.
 4. **Close gracefully.** Send SIGTERM, the same signal as closing the tab, and wait up to 60 seconds for a clean exit. Never SIGKILL.
-5. **Park the tab.** Type a small line into the tab's shell that prints the 💤 message and waits with `read`. Only the shell stays in memory, about 1 MB.
+5. **Park the tab.** Type a small line into the tab's shell that prints the 💤 message and waits with `read`. Only the shell stays in memory, about 1 MB. In tmux and Herdr the tab title also gets a 💤 prefix (single-pane tabs only), restored on wake.
 6. **Resume.** Enter runs the agent's own resume command in the original folder. The conversation, history and context are the agent's own files, untouched.
 
-Every action is logged to `~/.agent-snooze/agent-snooze.log`.
+Every action is logged to `~/.agent-snooze/agent-snooze.log`. Each parked session is one file, `~/.agent-snooze/parked/<agent>-<sessionId>.json` (records from 0.1, keyed by tty, are migrated on first read).
+
+### The busy rule
+
+`ps` CPU is a decaying average and jumps around: one session idle for 20 days read 4%, 3%, 42%, 4%, 2% in a row. So:
+
+- **The agent says it is idle** (Claude's session file says `idle`; Codex has no open turn): CPU is ignored unless it is sustained. If `ps` shows more than 20%, agent-snooze takes 3 fresh samples one second apart, and the session counts as busy only if **all three** are above 20%.
+- **No idle status from the agent:** any `ps` reading above 5% counts as busy, as before.
+- The other busy signals always win: the agent reports a turn in progress, a shell command runs under it, or the terminal reports it working.
+
+### After a reboot
+
+Every tty number changes on reboot, and the 💤 prompts are gone with the old shells. The parked records survive, because they are keyed by session, not by tty. When your terminal restores its tabs as plain shells, run:
+
+```
+agent-snooze repark            # dry run: which tab gets which session
+agent-snooze repark --apply    # type the 💤 prompt into those tabs again
+```
+
+A record matches a tab by connector pane id first (only if the tab's folder is the session's folder), then by folder + tab name. Two equally good tabs: it skips rather than guess. A tab is used only if it sits at a plain shell, and a tab that already shows the prompt is left alone (`--force` overrides that check).
+
+Tools that restore tabs themselves can ask:
+
+```
+agent-snooze parked --json         # JSON array of parked sessions
+agent-snooze is-parked <sessionId> # exit 0 if parked, 1 if not
+```
+
+Each entry of `parked --json` has `agent`, `sessionId`, `cwd`, `label`, `connector`, `paneId`, `paneLabel`, `tty`, `parkedAt`, `reparkedAt`, `idleDays`, `method` and `resume` (`{ argv, cwd }`). A record disappears when the session wakes: Enter at the prompt, `agent-snooze wake`, or agent-snooze seeing the session running again on its next run.
 
 ## Safety
 
@@ -145,8 +173,11 @@ The check before each prompt is a plain file test. It starts no process.
 |---|---|
 | `agent-snooze` | Dry run: list sessions and what would happen |
 | `agent-snooze --apply` | Snooze idle sessions |
-| `agent-snooze wake` | Resume the session parked on this terminal |
-| `agent-snooze list` | Show all parked sessions and their resume commands |
+| `agent-snooze wake` | Resume the session parked on this terminal (`--session <id>`: that session) |
+| `agent-snooze parked` | Show all parked sessions and their resume commands (`--json` for tools; alias `list`) |
+| `agent-snooze is-parked <sessionId>` | Exit 0 if that session is parked, else 1 |
+| `agent-snooze repark [--apply]` | After a reboot: show the 💤 prompt again in matching tabs |
+| `agent-snooze schedule on\|off\|status` | Daily `--apply` run at 10:00 (macOS LaunchAgent; Linux prints a cron line) |
 | `agent-snooze init zsh\|bash\|fish` | Print the shell hook |
 
 | Option | Default | Meaning |
@@ -160,38 +191,23 @@ The check before each prompt is a plain file test. It starts no process.
 | `AGENT_SNOOZE_HOME` | State folder (default `~/.agent-snooze`) |
 | `AGENT_SNOOZE_KITTY_SOCKET` | Kitty remote-control socket |
 | `AGENT_SNOOZE_EXPERIMENTAL_CMUX=1` | Turn on the cmux connector |
+| `AGENT_SNOOZE_TMUX`, `AGENT_SNOOZE_HERDR`, `AGENT_SNOOZE_HERDR_APP` | Paths to `tmux`, `herdr-core`, `herdr-app` |
 
 ## Running it on a schedule
 
 Optional. Run a dry run by hand first and check the list.
 
-**cron** (every day at 03:00):
-
 ```
-0 3 * * * /usr/local/bin/agent-snooze --apply --days 3 >/dev/null 2>&1
-```
-
-**macOS LaunchAgent**, saved as `~/Library/LaunchAgents/dev.agent-snooze.plist`, then `launchctl load ~/Library/LaunchAgents/dev.agent-snooze.plist`:
-
-```xml
-<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-  <key>Label</key><string>dev.agent-snooze</string>
-  <key>ProgramArguments</key>
-  <array>
-    <string>/usr/local/bin/agent-snooze</string>
-    <string>--apply</string>
-    <string>--days</string><string>3</string>
-  </array>
-  <key>StartCalendarInterval</key>
-  <dict><key>Hour</key><integer>3</integer><key>Minute</key><integer>0</integer></dict>
-</dict>
-</plist>
+agent-snooze schedule on      # every day at 10:00: agent-snooze --apply --days 3
+agent-snooze schedule status  # on/off, and the last lines of the log
+agent-snooze schedule off     # remove it
 ```
 
-Use the path from `which agent-snooze`. In a scheduled run, iTerm2 and Terminal.app need the Automation permission granted to the scheduler, and cmux is not reachable, so those tabs get the fallback message.
+On macOS this installs a LaunchAgent, `~/Library/LaunchAgents/dev.agent-snooze.daily.plist`, that runs the absolute node + script path (it works from launchd's bare environment) and logs to `~/.agent-snooze/daily.log`. If the Mac was asleep at 10:00, launchd runs it on wake; it does not run for a time when the Mac was off. `--days N` changes the threshold.
+
+On Linux, `schedule on` prints a crontab line to add with `crontab -e` (cron does not catch up after sleep; use anacron or a systemd timer if you need that).
+
+In a scheduled run, iTerm2 and Terminal.app need the Automation permission granted to `node`, and cmux is not reachable, so those tabs get the fallback message.
 
 ## FAQ
 
@@ -203,6 +219,9 @@ About 1 MB: just the shell, waiting on `read`. No Node process stays behind.
 
 **What if I press Ctrl-C at the 💤 prompt?**
 You get a normal shell. Run `agent-snooze wake` in that tab to resume later. With the shell hook, Ctrl-C dismisses the prompt for good; the conversation is still on disk, and the agent's own resume picker (`claude --resume`, `codex resume`) finds it.
+
+**What happens after a reboot?**
+The prompts are gone but the records are not. Run `agent-snooze repark` once your tabs are back (see [After a reboot](#after-a-reboot)).
 
 **What if I closed the tab?**
 The conversation is still saved. Resume it with the agent's own command, for example `claude --resume`.

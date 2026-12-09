@@ -1,6 +1,6 @@
 {
   "name": "agent-snooze",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Close idle Claude Code and Codex CLI sessions to free RAM, and park each terminal tab on a one-key resume of the same conversation.",
   "type": "module",
   "bin": {

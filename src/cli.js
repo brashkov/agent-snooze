@@ -1,12 +1,15 @@
-import { readProcs, run } from './proc.js';
+import { readProcs, run, sampleCpu, cwdOf } from './proc.js';
 import { makeLogger } from './log.js';
 import { AGENTS } from './agents/index.js';
 import { listAllPanes } from './terminals/index.js';
 import { evaluate, protectedPids } from './discover.js';
-import { snooze, listParked, parkMethod } from './park.js';
+import { snooze, parkMethod } from './park.js';
+import { listParked, findParked, pruneRunning, publicRecord } from './state.js';
+import { repark } from './repark.js';
+import { schedule } from './schedule.js';
 import { wake, currentTty, resumeLine } from './wake.js';
 import { initSnippet } from './hook.js';
-import { DEFAULT_DAYS } from './config.js';
+import { DEFAULT_DAYS, CPU_SAMPLES, CPU_SAMPLE_MS } from './config.js';
 import { selfCommandInfo } from './invoke.js';
 
 const HELP = `agent-snooze: close idle AI coding-agent sessions and park the tab on a resume prompt
@@ -17,7 +20,13 @@ Usage:
   agent-snooze wake [--now] [--emit]                     resume the session parked on this terminal
                                                          (--emit: print the resume command for eval;
                                                          --shell fish: quote for fish; --lazy: print the shell-only wait line)
-  agent-snooze list                                      show parked sessions
+                                                         (--session ID: that parked session, not this tty)
+  agent-snooze parked [--json]                           show parked sessions (alias: list)
+  agent-snooze is-parked <sessionId>                     exit 0 if that session is parked, else 1
+  agent-snooze repark [--apply] [--force]                after a reboot: show the 💤 prompt again in
+                                                         matching tabs that sit at a plain shell
+  agent-snooze schedule on|off|status [--days N]         daily --apply run at 10:00 (macOS LaunchAgent;
+                                                         Linux: prints a cron line)
   agent-snooze init zsh|bash|fish                        print the shell hook (add to your rc file)
 
 Options:
@@ -27,7 +36,10 @@ Options:
 `;
 
 export function parseArgs(argv) {
-  const o = { cmd: 'snooze', apply: false, days: DEFAULT_DAYS, only: null, tty: null, now: false, emit: false, lazy: false, wakeShell: 'posix', shell: null };
+  const o = {
+    cmd: 'snooze', apply: false, days: DEFAULT_DAYS, only: null, tty: null, now: false, emit: false, lazy: false,
+    wakeShell: 'posix', shell: null, session: null, dismiss: false, json: false, force: false, arg: null,
+  };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     const val = () => { if (i + 1 >= argv.length) throw new Error(`${a} needs a value`); return argv[++i]; };
@@ -39,10 +51,15 @@ export function parseArgs(argv) {
     else if (a === '--now') o.now = true;
     else if (a === '--emit') o.emit = true;
     else if (a === '--lazy') o.lazy = true;
+    else if (a === '--session') o.session = val();
+    else if (a === '--json') o.json = true;
+    else if (a === '--force') o.force = true;
+    else if (a === '--dismiss') o.dismiss = true;
     else if (a === '--shell') { o.wakeShell = val() === 'fish' ? 'fish' : 'posix'; }
     else if (a === '-h' || a === '--help' || a === 'help') o.cmd = 'help';
-    else if (['wake', 'list', 'init'].includes(a) && o.cmd === 'snooze') o.cmd = a;
+    else if (['wake', 'list', 'parked', 'is-parked', 'repark', 'schedule', 'init'].includes(a) && o.cmd === 'snooze') o.cmd = a === 'list' ? 'parked' : a;
     else if (o.cmd === 'init' && !o.shell) o.shell = a;
+    else if ((o.cmd === 'is-parked' || o.cmd === 'schedule') && !o.arg) o.arg = a;
     else throw new Error(`unknown argument: ${a}`);
   }
   return o;
@@ -56,12 +73,14 @@ function snoozeCmd(o) {
   if (o.apply && self.warning) log(`WARN running from a temporary npx cache; install with: npm i -g agent-snooze`);
   const procs = readProcs();
   const ctx = { run, env, procs };
-  const sessions = AGENTS.flatMap((a) => { try { return a.listSessions(ctx); } catch { return []; } });
+  const sessions = liveSessions(ctx);
+  pruneRunning(sessions, env, log);
   const panes = listAllPanes(ctx);
   const adapters = Object.fromEntries(AGENTS.map((a) => [a.name, a]));
   const results = evaluate({
     sessions, panes, procs, adapters,
     protect: protectedPids(procs), selfTty: currentTty(procs), days: o.days, only: o.only,
+    sampleCpu: (pids) => sampleCpu(pids, { samples: CPU_SAMPLES, intervalMs: CPU_SAMPLE_MS }),
   });
   if (o.only && !results.length) { log(`nothing matches --only ${o.only}`); return 1; }
 
@@ -88,10 +107,44 @@ function snoozeCmd(o) {
   return done === cands.length ? 0 : 1;
 }
 
-function listCmd() {
-  const parked = listParked();
-  if (!parked.length) { console.log('No snoozed sessions.'); return 0; }
-  for (const p of parked) console.log(`${p.tty}  ${p.agent} ${p.sessionId}  "${p.label}"  parked ${p.parkedAt} via ${p.method}\n    resume: ${resumeLine(p)}`);
+function liveSessions(ctx) {
+  return AGENTS.flatMap((a) => { try { return a.listSessions(ctx); } catch { return []; } });
+}
+
+/** Parked records, minus sessions that are running again (those records are removed). */
+function currentParked(log) {
+  const procs = readProcs();
+  pruneRunning(liveSessions({ run, env: process.env, procs }), process.env, log);
+  return { procs, records: listParked() };
+}
+
+function parkedCmd(o) {
+  const { records } = currentParked(makeLogger({ mode: 'LIST', quiet: true }));
+  if (o.json) { process.stdout.write(JSON.stringify(records.map(publicRecord), null, 2) + '\n'); return 0; }
+  if (!records.length) { console.log('No snoozed sessions.'); return 0; }
+  for (const p of records) {
+    const where = p.pane ? `${p.pane.connector} ${p.pane.id}` : (p.tty || 'no tab');
+    console.log(`${p.agent} ${p.sessionId}  "${p.label}"  [${where}]  parked ${p.parkedAt}${p.reparkedAt ? `, re-parked ${p.reparkedAt}` : ''} via ${p.method}\n    resume: ${resumeLine(p)}`);
+  }
+  return 0;
+}
+
+function isParkedCmd(o) {
+  if (!o.arg) { console.error('usage: agent-snooze is-parked <sessionId>'); return 2; }
+  currentParked(makeLogger({ mode: 'LIST', quiet: true }));
+  return findParked(o.arg) ? 0 : 1;
+}
+
+function reparkCmd(o) {
+  const log = makeLogger({ mode: o.apply ? 'REPARK' : 'REPARK-DRY' });
+  const { procs, records } = currentParked(log);
+  if (!records.length) { log('nothing is parked'); return 0; }
+  const ctx = { run, env: process.env, procs };
+  const panes = listAllPanes(ctx);
+  const need = panes.filter((p) => !p.cwd && p.shellPid).map((p) => p.shellPid);
+  const cwds = cwdOf(need);
+  for (const p of panes) if (!p.cwd && cwds.has(p.shellPid)) p.cwd = cwds.get(p.shellPid);
+  repark({ records, panes, procs, env: process.env, run, log, apply: o.apply, force: o.force, selfTty: currentTty(procs) });
   return 0;
 }
 
@@ -100,8 +153,14 @@ export async function main(argv) {
   try { o = parseArgs(argv); } catch (e) { console.error(`agent-snooze: ${e.message}\n\n${HELP}`); return 2; }
   switch (o.cmd) {
     case 'help': console.log(HELP); return 0;
-    case 'list': return listCmd();
-    case 'wake': return wake({ tty: o.tty, now: o.now, emit: o.emit, lazy: o.lazy, shell: o.wakeShell, log: makeLogger({ mode: 'WAKE', quiet: true }) });
+    case 'parked': return parkedCmd(o);
+    case 'is-parked': return isParkedCmd(o);
+    case 'repark': return reparkCmd(o);
+    case 'schedule': {
+      if (!['on', 'off', 'status'].includes(o.arg)) { console.error('usage: agent-snooze schedule on|off|status [--days N]'); return 2; }
+      return schedule(o.arg, { days: o.days });
+    }
+    case 'wake': return wake({ tty: o.tty, session: o.session, dismiss: o.dismiss, now: o.now, emit: o.emit, lazy: o.lazy, shell: o.wakeShell, log: makeLogger({ mode: 'WAKE', quiet: true }) });
     case 'init': {
       const s = initSnippet(o.shell);
       if (!s) { console.error('usage: agent-snooze init zsh|bash|fish'); return 2; }

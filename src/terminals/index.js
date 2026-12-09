@@ -6,6 +6,10 @@
 //   listPanes({ run, env, procs })         -> [{ connector, id, tty, shellPid, foregroundPid?, current, label, busy }]
 //   atShell(pane, { run, env })            -> bool   (the pane is back at a shell prompt)
 //   typeLine(pane, text, { run, env })     -> { ok, error? }   (type text + Enter, no focus needed)
+// Optional:
+//   pane.cwd                               the pane shell's working directory (repark matching)
+//   mark(pane, rec, ctx)                   -> mark | null      (put 💤 in the tab title; Herdr, tmux)
+//   unmark(paneRef, mark, ctx)             -> bool             (restore it on wake)
 //
 // iTerm2, Terminal.app, Kitty, WezTerm and cmux drop in here with the same shape.
 import herdr from './herdr.js';

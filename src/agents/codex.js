@@ -161,6 +161,12 @@ export default {
     return busyFromRollout(session.rollout);
   },
 
+  /** No open turn: the newest turn event is a completion. CPU then only counts when sustained. */
+  statusIdle(session) {
+    const text = session.rollout ? tail(session.rollout) : null;
+    return text !== null && turnState(text) === 'done';
+  },
+
   /** Right before closing: the binary still holds the same rollout, and no turn started meanwhile. */
   recheck(session, runFn = defaultRun) {
     const now = openRollouts([session.binPid], runFn).get(session.binPid);

@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.2.0 (unreleased)
+
+- Parked records are keyed by session: `~/.agent-snooze/parked/<agent>-<sessionId>.json`. 0.1 tty-keyed records migrate on read. A tty is only trusted for records from the current boot.
+- `agent-snooze parked [--json]` (alias `list`) and `agent-snooze is-parked <sessionId>` for tools.
+- `agent-snooze repark [--apply]`: after a reboot, type the 💤 prompt again into matching tabs at a plain shell.
+- The typed prompt and the shell hook wake by session id (`wake --session`), so they work on any tty. Old 0.1 prompts still wake by tty.
+- Waking clears the record; so does seeing the session running again.
+- Fair busy check: when the agent says it is idle, CPU counts only if 3 fresh samples over ~3 s are all above 20%.
+- Tab title gets a 💤 prefix in tmux and Herdr (single-pane tabs), restored on wake.
+- `agent-snooze schedule on|off|status`: daily run at 10:00 via a macOS LaunchAgent; Linux gets a cron line.
+- Shell hook v2: re-run `agent-snooze init` in new shells (old hooked shells fall back to typing the prompt).
+
 ## 0.1.0 (unreleased)
 
 First version.

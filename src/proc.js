@@ -1,5 +1,6 @@
 // Process table helpers. All parsing is pure so it can be unit tested with fixtures.
 import { execFileSync } from 'node:child_process';
+import fs from 'node:fs';
 import path from 'node:path';
 import { normTty } from './tty.js';
 
@@ -86,4 +87,84 @@ export function waitFor(fn, timeoutMs, stepMs = 500) {
     sleepMs(stepMs);
   }
   return fn();
+}
+
+/** ps TIME ("[dd-][hh:]mm:ss[.cc]") -> seconds, or null. */
+export function parseCpuTime(s) {
+  const m = /^\s*(?:(\d+)-)?([\d:.,]+)\s*$/.exec(String(s ?? ''));
+  if (!m) return null;
+  const parts = m[2].replace(',', '.').split(':').map(Number);
+  if (!parts.length || parts.some((n) => !Number.isFinite(n))) return null;
+  let sec = 0;
+  for (const n of parts) sec = sec * 60 + n;
+  return sec + (m[1] ? Number(m[1]) * 86400 : 0);
+}
+
+/** Parse `ps -o pid=,time= -p ...` into Map<pid, cpu seconds>. */
+export function parsePsTimes(stdout) {
+  const out = new Map();
+  for (const line of String(stdout).split('\n')) {
+    const m = /^\s*(\d+)\s+(\S+)\s*$/.exec(line);
+    const t = m && parseCpuTime(m[2]);
+    if (t != null) out.set(Number(m[1]), t);
+  }
+  return out;
+}
+
+/** Total CPU seconds used so far, per pid. Linux: /proc (tick resolution); elsewhere ps (centiseconds on macOS). */
+export function cpuSeconds(pids, { runFn = run, procfs = fs.existsSync('/proc/self/stat') } = {}) {
+  if (!pids.length) return new Map();
+  if (procfs) {
+    const out = new Map();
+    for (const pid of pids) {
+      try {
+        const st = fs.readFileSync(`/proc/${pid}/stat`, 'utf8');
+        const f = st.slice(st.lastIndexOf(')') + 2).split(' '); // fields after "(comm)", starting at field 3
+        out.set(pid, (Number(f[11]) + Number(f[12])) / 100); // utime + stime, USER_HZ is 100 on Linux
+      } catch { /* gone */ }
+    }
+    return out;
+  }
+  const r = runFn('ps', ['-o', 'pid=,time=', '-p', pids.join(',')]);
+  return parsePsTimes(r.stdout || '');
+}
+
+/**
+ * CPU % of a set of pids, measured fresh: `samples` readings, each over `intervalMs`.
+ * Unlike ps %cpu (a decaying average), each number is what they really used in that interval.
+ */
+export function sampleCpu(pids, { samples = 3, intervalMs = 1000, read = cpuSeconds, sleep = sleepMs, clock = Date.now } = {}) {
+  const out = [];
+  let prev = read(pids), t0 = clock();
+  for (let i = 0; i < samples; i++) {
+    sleep(intervalMs);
+    const cur = read(pids), t1 = clock();
+    let used = 0;
+    for (const [pid, sec] of cur) if (prev.has(pid)) used += Math.max(0, sec - prev.get(pid));
+    out.push(Math.round((used / Math.max(1e-3, (t1 - t0) / 1000)) * 1000) / 10);
+    prev = cur; t0 = t1;
+  }
+  return out;
+}
+
+/** Parse `lsof -a -d cwd -F pn` into Map<pid, cwd>. */
+export function parseLsofCwd(stdout) {
+  const out = new Map();
+  let pid = null;
+  for (const line of String(stdout).split('\n')) {
+    if (line.startsWith('p')) pid = Number(line.slice(1));
+    else if (line.startsWith('n') && pid && !out.has(pid)) out.set(pid, line.slice(1));
+  }
+  return out;
+}
+
+/** Working directory per pid (one lsof call; /proc on Linux). */
+export function cwdOf(pids, { runFn = run, procfs = fs.existsSync('/proc/self/cwd') } = {}) {
+  if (!pids.length) return new Map();
+  if (procfs) {
+    const out = new Map();
+    for (const pid of pids) { try { out.set(pid, fs.readlinkSync(`/proc/${pid}/cwd`)); } catch { /* gone */ } }
+    return out;
+  }
+  return parseLsofCwd(runFn('lsof', ['-nP', '-a', '-d', 'cwd', '-p', pids.join(','), '-F', 'pn']).stdout || '');
 }

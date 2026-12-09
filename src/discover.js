@@ -3,7 +3,7 @@
 import { ancestors, descendants } from './proc.js';
 import { findPane } from './terminals/index.js';
 import { idleDays } from './idle.js';
-import { BUSY_CPU_PERCENT, SHELLS } from './config.js';
+import { BUSY_CPU_PERCENT, SUSTAINED_CPU_PERCENT, SHELLS } from './config.js';
 
 /** Every pid the tool must never touch: itself and all its parents (the agent session that ran it). */
 export function protectedPids(procs, selfPid = process.pid) {
@@ -20,7 +20,20 @@ export function matchesOnly(only, session, pane) {
 /**
  * @returns {Array<{session, pane, adapter, idle, memMb, ok: boolean, reason: string}>}
  */
-export function evaluate({ sessions, panes, procs, adapters, protect, selfTty = null, days, only = null, now = Date.now() }) {
+/**
+ * CPU verdict for one session. Pure apart from the injected sampler.
+ * statusIdle: the agent's own status says idle (Claude pidfile "idle", Codex no open turn).
+ * Returns a busy reason or null.
+ */
+export function cpuBusy({ psCpu, statusIdle, pids, sampleCpu }) {
+  if (!statusIdle) return psCpu > BUSY_CPU_PERCENT ? `cpu ${psCpu.toFixed(1)}%` : null;
+  if (psCpu <= SUSTAINED_CPU_PERCENT) return null;
+  if (!sampleCpu) return `cpu ${psCpu.toFixed(1)}%`; // cannot confirm: stay safe
+  const s = sampleCpu(pids);
+  return s.length && s.every((v) => v > SUSTAINED_CPU_PERCENT) ? `cpu sustained ${s.map((v) => `${v.toFixed(0)}%`).join(' ')}` : null;
+}
+
+export function evaluate({ sessions, panes, procs, adapters, protect, selfTty = null, days, only = null, now = Date.now(), sampleCpu = null }) {
   const out = [];
   for (const session of sessions) {
     const pane = findPane(session, panes);
@@ -46,8 +59,11 @@ export function evaluate({ sessions, panes, procs, adapters, protect, selfTty = 
     if (pane?.busy) { skip(`busy (${pane.busy})`); continue; }
     const shells = [...kids].filter((k) => SHELLS.includes(procs.get(k)?.name));
     if (shells.length) { skip(`busy (shell child running: ${shells.join(',')})`); continue; }
-    const cpu = [session.pid, ...kids].reduce((a, p) => a + (procs.get(p)?.cpu || 0), 0);
-    if (cpu > BUSY_CPU_PERCENT) { skip(`busy (cpu ${cpu.toFixed(1)}%)`); continue; }
+    const pids = [session.pid, ...kids];
+    const psCpu = pids.reduce((a, p) => a + (procs.get(p)?.cpu || 0), 0);
+    const statusIdle = !!adapter.statusIdle?.(session);
+    const cpu = cpuBusy({ psCpu, statusIdle, pids, sampleCpu });
+    if (cpu) { skip(`busy (${cpu})`); continue; }
 
     r.ok = true;
     r.reason = 'idle';

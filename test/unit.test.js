@@ -71,7 +71,8 @@ test('normTty / ttyKey', () => {
 test('tmux: parse list-panes', () => {
   const panes = parseTmuxPanes(fx('tmux-panes.txt'));
   assert.equal(panes.length, 3);
-  assert.deepEqual(panes[0], { connector: 'tmux', id: '%0', shellPid: 300, tty: '/dev/ttys002', current: 'claude', label: 'work:0.0', busy: null });
+  assert.deepEqual(panes[0], { connector: 'tmux', id: '%0', shellPid: 300, tty: '/dev/ttys002', current: 'claude', label: 'work:0.0', cwd: null, busy: null });
+  assert.equal(parseTmuxPanes('%5\u001f10\u001f/dev/ttys009\u001fzsh\u001fs:1.0\u001f/tmp/x\n')[0].cwd, '/tmp/x');
 });
 
 test('herdr: ls keeps local live terminals only; get -> pane with tty from the shell pid', () => {
@@ -115,6 +116,7 @@ test('claude pidfile parsing + process check', () => {
 function fakeAdapter(lastMs) {
   return {
     name: 'claude',
+    statusIdle: (s) => s.status === 'idle',
     lastActivity: (s) => (lastMs[s.pid] == null ? null : { ms: lastMs[s.pid], source: 'transcript' }),
     busyReason: (s) => (s.status && s.status !== 'idle' ? `agent status "${s.status}"` : null),
   };
@@ -160,7 +162,8 @@ test('busy: agent status, pane status, shell child, cpu', () => {
   const pane = { ...herdrPaneFromGet(fx('herdr-get-busy.json'), procs), foregroundPid: 301 };
   assert.match(run([S(301)], { panes: [pane] })[0].reason, /herdr status/);
   assert.match(run([S(501)])[0].reason, /shell child/);
-  assert.match(run([S(401)])[0].reason, /cpu 7.5/);
+  assert.match(run([S(401, { status: null })])[0].reason, /cpu 7.5/); // no idle status: one ps reading > 5% is busy
+  assert.equal(run([S(401)])[0].ok, true); // status idle: 7.5% is under the sustained bar
   const ok = run([S(301)])[0];
   assert.equal(ok.ok, true);
   assert.equal(ok.memMb, Math.round(60000 / 1024)); // claude + its node child
@@ -188,10 +191,13 @@ test('hookShellFor / parkMethod', () => {
   const tmuxPane = parseTmuxPanes(fx('tmux-panes.txt'))[0];
   assert.equal(parkMethod(S(301), tmuxPane, procs, env), 'tmux');
   assert.equal(parkMethod(S(301), null, procs, env), 'tty');
-  fs.writeFileSync(path.join(home, 'hooks', 'ttys002'), '300\n'); // the shell that launched claude 301
+  fs.writeFileSync(path.join(home, 'hooks', 'ttys002'), '300\n'); // a 0.1 snippet: it looks for tty-keyed records
+  assert.equal(hookShellFor(S(301), procs, env), null);
+  assert.equal(parkMethod(S(301), tmuxPane, procs, env), 'tmux');
+  fs.writeFileSync(path.join(home, 'hooks', 'ttys002'), '300 v2\n'); // the shell that launched claude 301
   assert.equal(hookShellFor(S(301), procs, env), 300);
   assert.equal(parkMethod(S(301), tmuxPane, procs, env), 'hook');
-  fs.writeFileSync(path.join(home, 'hooks', 'ttys002'), '200\n'); // stale: other tty, not a parent
+  fs.writeFileSync(path.join(home, 'hooks', 'ttys002'), '200 v2\n'); // stale: other tty, not a parent
   assert.equal(hookShellFor(S(301), procs, env), null);
   fs.rmSync(home, { recursive: true });
 });
@@ -209,7 +215,7 @@ test('closeProcess: SIGTERM then wait; reports slow and stuck exits', () => {
 
 // ---------- cli + hook ----------
 test('parseArgs', () => {
-  assert.deepEqual(parseArgs([]), { cmd: 'snooze', apply: false, days: 3, only: null, tty: null, now: false, emit: false, lazy: false, wakeShell: 'posix', shell: null });
+  assert.deepEqual(parseArgs([]), { cmd: 'snooze', apply: false, days: 3, only: null, tty: null, now: false, emit: false, lazy: false, wakeShell: 'posix', shell: null, session: null, dismiss: false, json: false, force: false, arg: null });
   const o = parseArgs(['--apply', '--days', '0', '--only', '%3']);
   assert.equal(o.apply, true); assert.equal(o.days, 0); assert.equal(o.only, '%3');
   assert.equal(parseArgs(['init', 'fish']).shell, 'fish');
@@ -548,4 +554,374 @@ test('invoke: old parked tabs keep working (wake flags their typed lines use sti
   }
   // the hook snippet embeds whatever command it is given
   assert.match(initSnippet('zsh', { cmd: "'/usr/bin/node' '/x/bin/agent-snooze.js'" }), /eval "\$\('\/usr\/bin\/node' '\/x\/bin\/agent-snooze.js' wake --emit --lazy/);
+});
+
+// ---------- fair busy check (CPU) ----------
+import { cpuBusy } from '../src/discover.js';
+import { parseCpuTime, parsePsTimes, sampleCpu, parseLsofCwd } from '../src/proc.js';
+
+test('busy CPU: idle status ignores a jumpy ps reading unless every fresh sample is > 20%', () => {
+  let calls = 0;
+  const sampler = (vals) => () => { calls++; return vals; };
+  // the real case: pidfile says idle, ps said 9.5% -> not busy, no sampling needed under 20%
+  assert.equal(cpuBusy({ psCpu: 9.5, statusIdle: true, pids: [1], sampleCpu: sampler([50, 50, 50]) }), null);
+  assert.equal(calls, 0);
+  // ps spiked to 42.1% but fresh samples are low -> idle
+  assert.equal(cpuBusy({ psCpu: 42.1, statusIdle: true, pids: [1], sampleCpu: sampler([4.2, 3.5, 2.5]) }), null);
+  // one high sample is not enough
+  assert.equal(cpuBusy({ psCpu: 42.1, statusIdle: true, pids: [1], sampleCpu: sampler([80, 3, 90]) }), null);
+  // sustained -> busy
+  assert.match(cpuBusy({ psCpu: 60, statusIdle: true, pids: [1], sampleCpu: sampler([35, 40, 25]) }), /sustained 35% 40% 25%/);
+  // no sampler available -> stay safe
+  assert.match(cpuBusy({ psCpu: 42, statusIdle: true, pids: [1] }), /cpu 42.0%/);
+  // no idle status from the agent: old conservative rule (> 5% is busy)
+  assert.match(cpuBusy({ psCpu: 9.5, statusIdle: false, pids: [1], sampleCpu: sampler([0, 0, 0]) }), /cpu 9.5%/);
+  assert.equal(cpuBusy({ psCpu: 4, statusIdle: false, pids: [1] }), null);
+});
+
+test('busy CPU: evaluate wires statusIdle + sampler; other busy signals still win', () => {
+  const p = new Map(procs);
+  p.set(9999, { pid: 9999, ppid: 1, cpu: 0, rssKb: 0, tty: null, name: 'node', comm: 'node' });
+  p.set(401, { ...p.get(401), cpu: 42.1 });
+  const ev = (sess, samples) => evaluate({ sessions: [sess], panes: [], procs: p, adapters: { claude: fakeAdapter({ [sess.pid]: NOW - 20 * DAY }) }, protect: protectedPids(p, 9999), days: 3, now: NOW, sampleCpu: () => samples })[0];
+  assert.equal(ev(S(401), [4.2, 3.5, 4.0]).ok, true);
+  assert.match(ev(S(401), [30, 30, 30]).reason, /cpu sustained/);
+  assert.match(ev(S(401, { status: 'busy' }), [0, 0, 0]).reason, /agent status "busy"/);
+  assert.match(ev(S(501), [0, 0, 0]).reason, /shell child/);
+});
+
+test('cpu sampling: ps TIME parsing and deltas per interval', () => {
+  assert.equal(parseCpuTime('0:01.50'), 1.5);
+  assert.equal(parseCpuTime('12:03.25'), 723.25);
+  assert.equal(parseCpuTime('1:00:00'), 3600);
+  assert.equal(parseCpuTime('2-00:00:01'), 172801);
+  assert.equal(parseCpuTime('x'), null);
+  assert.deepEqual([...parsePsTimes('  10   0:01.00\n  11 1:02.50\nbad\n')], [[10, 1], [11, 62.5]]);
+  // two pids, 1s intervals: used 0.3s, 0.05s, 0.25s -> 30%, 5%, 25%; a pid that vanished is ignored
+  const reads = [new Map([[1, 10], [2, 5]]), new Map([[1, 10.2], [2, 5.1]]), new Map([[1, 10.25]]), new Map([[1, 10.5], [2, 9]])];
+  let t = 0;
+  const out = sampleCpu([1, 2], { samples: 3, intervalMs: 1000, read: () => reads.shift(), sleep: () => { t += 1000; }, clock: () => t });
+  assert.deepEqual(out, [30, 5, 25]);
+  assert.deepEqual([...parseLsofCwd('p10\nfcwd\nn/Users/x/proj\np11\nfcwd\nn/tmp\n')], [[10, '/Users/x/proj'], [11, '/tmp']]);
+});
+
+test('adapters: statusIdle (claude pidfile idle; codex no open turn)', async () => {
+  const claude = (await import('../src/agents/claude.js')).default;
+  assert.equal(claude.statusIdle({ status: 'idle' }), true);
+  assert.equal(claude.statusIdle({ status: 'busy' }), false);
+  assert.equal(claude.statusIdle({ status: null }), false);
+  const codex = (await import('../src/agents/codex.js')).default;
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'snz-cx-'));
+  const f = path.join(dir, 'r.jsonl');
+  const ev = (t) => JSON.stringify({ type: 'event_msg', payload: { type: t } });
+  fs.writeFileSync(f, [ev('task_started'), ev('task_complete')].join('\n') + '\n');
+  assert.equal(codex.statusIdle({ rollout: f }), true);
+  fs.appendFileSync(f, ev('task_started') + '\n');
+  assert.equal(codex.statusIdle({ rollout: f }), false);
+  fs.rmSync(dir, { recursive: true });
+});
+
+// ---------- session-keyed state ----------
+import { listParked, findParked, findByTty, pruneRunning, publicRecord, writeParked, removeParked, recordKey, upgradeRecord, hookParkedFile } from '../src/state.js';
+
+const V1 = (tty, id, extra = {}) => ({
+  v: 1, ttyKey: tty, tty: `/dev/${tty}`, agent: 'claude', sessionId: id, cwd: '/w/a',
+  resume: { argv: ['claude', '--resume', id], cwd: '/w/a' }, label: 'lbl', idleDays: 5, pid: 123,
+  pane: { connector: 'herdr', id: 't5' }, method: 'herdr', parkedAt: '2026-11-20T11:46:35.445Z', ...extra,
+});
+const ID1 = '11111111-2222-3333-4444-555555555555';
+const ID2 = '66666666-7777-8888-9999-000000000000';
+
+test('state: v1 tty-keyed records migrate on read to <agent>-<sessionId>.json', () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'snz-st-'));
+  const env = { AGENT_SNOOZE_HOME: home };
+  const dir = path.join(home, 'parked');
+  fs.mkdirSync(dir);
+  fs.writeFileSync(path.join(dir, 'ttys003.json'), JSON.stringify(V1('ttys003', ID1)));
+  fs.writeFileSync(path.join(dir, 'ttys004.json'), JSON.stringify(V1('ttys004', ID2)));
+  // same session parked twice under two ttys: the newer wins
+  fs.writeFileSync(path.join(dir, 'ttys009.json'), JSON.stringify(V1('ttys009', ID2, { parkedAt: '2026-11-25T00:00:00Z', label: 'newer' })));
+  fs.writeFileSync(path.join(dir, 'garbage.json'), '{nope');
+  const recs = listParked(env);
+  assert.deepEqual(recs.map((r) => recordKey(r)), [`claude-${ID1}`, `claude-${ID2}`]);
+  assert.equal(recs[1].label, 'newer');
+  assert.deepEqual(fs.readdirSync(dir).sort(), [`claude-${ID1}.json`, `claude-${ID2}.json`, 'garbage.json']);
+  const r = JSON.parse(fs.readFileSync(path.join(dir, `claude-${ID1}.json`), 'utf8'));
+  assert.equal(r.v, 2); assert.equal(r.ttyKey, undefined); assert.equal(r.tty, '/dev/ttys003');
+  assert.deepEqual(r.pane, { connector: 'herdr', id: 't5', label: null, shellPid: null });
+  assert.equal(upgradeRecord({ nope: 1 }), null);
+  // public shape for `parked --json`
+  assert.deepEqual(Object.keys(publicRecord(recs[0])), ['agent', 'sessionId', 'cwd', 'label', 'connector', 'paneId', 'paneLabel', 'tty', 'parkedAt', 'reparkedAt', 'idleDays', 'method', 'resume']);
+  assert.equal(publicRecord(recs[0]).paneId, 't5');
+  fs.rmSync(home, { recursive: true });
+});
+
+test('state: find by session id / key / prefix; tty lookup only for records from this boot', () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'snz-st-'));
+  const env = { AGENT_SNOOZE_HOME: home };
+  writeParked(V1('ttys003', ID1), env);
+  assert.equal(findParked(ID1, env).sessionId, ID1);
+  assert.equal(findParked(`claude-${ID1}`, env).sessionId, ID1);
+  assert.equal(findParked('11111111', env).sessionId, ID1);
+  assert.equal(findParked('1111', env), null); // too short
+  assert.equal(findParked(ID2, env), null);
+  const parked = Date.parse('2026-11-20T11:46:35.445Z');
+  assert.equal(findByTty('/dev/ttys003', env, parked - 1000).sessionId, ID1); // same boot
+  assert.equal(findByTty('ttys003', env, parked + 1000), null); // rebooted since: the tty means nothing now
+  fs.rmSync(home, { recursive: true });
+});
+
+test('state: waking clears the record (and the hook marker); running again prunes it', () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'snz-st-'));
+  const env = { AGENT_SNOOZE_HOME: home };
+  const rec = writeParked(V1('ttys003', ID1), env);
+  writeParked(V1('ttys004', ID2), env);
+  const m = hookParkedFile(rec.tty, env);
+  fs.mkdirSync(path.dirname(m), { recursive: true });
+  fs.writeFileSync(m, `4242 ${recordKey(rec)}\n`);
+  removeParked(rec, env);
+  assert.equal(findParked(ID1, env), null);
+  assert.ok(!fs.existsSync(m));
+  const logged = [];
+  const gone = pruneRunning([{ agent: 'claude', sessionId: ID2 }, { agent: 'codex', sessionId: ID1 }], env, (l) => logged.push(l));
+  assert.equal(gone.length, 1);
+  assert.equal(listParked(env).length, 0);
+  assert.match(logged[0], /UNPARK claude 6666/);
+  fs.rmSync(home, { recursive: true });
+});
+
+test('wake --session: resolves the record, prints the resume line, clears the record; --dismiss too', async () => {
+  const { wake } = await import('../src/wake.js');
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'snz-st-'));
+  const env = { AGENT_SNOOZE_HOME: home };
+  const cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'snz-cwd-'));
+  writeParked(V1('ttys003', ID1, { cwd, resume: { argv: ['claude', '--resume', ID1], cwd }, pane: null }), env);
+  writeParked(V1('ttys004', ID2, { pane: null }), env);
+  const out = [];
+  const orig = process.stdout.write.bind(process.stdout);
+  const origErr = process.stderr.write.bind(process.stderr);
+  process.stdout.write = (c) => { out.push(String(c)); return true; };
+  process.stderr.write = () => true;
+  let code, code2, code3;
+  try {
+    code = await wake({ session: `claude-${ID1}`, emit: true, now: true, env, log: () => {} });
+    code2 = await wake({ session: ID1, emit: true, now: true, env, log: () => {} });
+    code3 = await wake({ session: ID2, dismiss: true, env, log: () => {} });
+  } finally { process.stdout.write = orig; process.stderr.write = origErr; }
+  assert.equal(code, 0);
+  assert.ok(out.join('').includes(`&& 'claude' '--resume' '${ID1}'`));
+  assert.equal(code2, 1); // already woken
+  assert.equal(code3, 0);
+  assert.equal(listParked(env).length, 0);
+  fs.rmSync(home, { recursive: true }); fs.rmSync(cwd, { recursive: true });
+});
+
+test('wake line names the session, so it works on any tty (after repark)', () => {
+  const rec = { ...recFor('x'), sessionId: ID1 };
+  assert.match(wakeTypedLine(rec, 'posix', 'CMD'), new RegExp(`eval "\\$\\(CMD wake --emit --now --session claude-${ID1}\\)"$`));
+  assert.match(wakeTypedLine(rec, 'fish', 'CMD'), new RegExp(`eval \\(CMD wake --emit --now --session claude-${ID1} --shell fish\\)$`));
+  assert.match(wakeTypedLine({ ...rec, sessionId: "x'; rm -rf ~" }, 'posix', 'CMD'), /--session 'claude-x'\\''; rm -rf ~'/);
+});
+
+test('hook snippets (v2): marker "<pid> v2", parked marker read with builtins, wake by session', () => {
+  for (const sh of ['zsh', 'bash', 'fish']) {
+    const s = initSnippet(sh, { cmd: 'agent-snooze' });
+    assert.match(s, /v2/);
+    assert.match(s, /\.parked/);
+    assert.match(s, /agent-snooze wake --emit --lazy (--shell fish )?--session/);
+    assert.match(s, /wake --dismiss --session/);
+  }
+});
+
+test('hook snippet (zsh + bash, real shells): fires only in the shell that owns the marker', () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'snz-hk-'));
+  const fake = path.join(home, 'fake.sh');
+  fs.writeFileSync(fake, '#!/bin/sh\necho "echo LAZY:$*"\n', { mode: 0o755 });
+  for (const sh of ['zsh', 'bash']) {
+    const snippet = initSnippet(sh, { cmd: shq(fake) });
+    // force a key (no tty in tests), then run the precmd once with our pid / another pid in the marker
+    const prog = (pidExpr) => `${snippet}\n_agent_snooze_key=ttys777; mkdir -p "$_agent_snooze_dir/hooks"; echo "${pidExpr} claude-${ID1}" > "$_agent_snooze_dir/hooks/ttys777.parked"; _agent_snooze_precmd`;
+    const mine = spawnSync(sh, ['-c', prog('$$')], { encoding: 'utf8', env: { ...process.env, AGENT_SNOOZE_HOME: home } });
+    assert.match(mine.stdout, new RegExp(`LAZY:wake --emit --lazy --session claude-${ID1}`), `${sh}: ${mine.stderr}`);
+    const other = spawnSync(sh, ['-c', prog('1')], { encoding: 'utf8', env: { ...process.env, AGENT_SNOOZE_HOME: home } });
+    assert.equal(other.stdout, '', `${sh}: another shell's marker must not fire`);
+  }
+  fs.rmSync(home, { recursive: true });
+});
+
+// ---------- repark ----------
+import { matchRecords, alreadyShowing, stripZz, repark as reparkRun } from '../src/repark.js';
+
+const R2 = (id, extra = {}) => upgradeRecord(V1('ttys003', id, extra));
+const idRp = (p) => p;
+
+test('repark matching: pane id first (cwd must agree), then cwd + label; ambiguity is skipped', () => {
+  const recA = R2(ID1, { cwd: '/w/a', pane: { connector: 'herdr', id: 't5', label: 'Space / agent-a' } });
+  const recB = R2(ID2, { cwd: '/w/b', pane: { connector: 'tmux', id: '%9', label: 's:0.0' } });
+  const panes = [
+    { connector: 'herdr', id: 't5', cwd: '/w/a', label: 'Space / 💤 agent-a' },
+    { connector: 'tmux', id: '%9', cwd: '/elsewhere', label: 'x:1.0' }, // same id after reboot, different tab
+    { connector: 'tmux', id: '%2', cwd: '/w/b', label: 's:0.0' },
+  ];
+  const m = matchRecords([recA, recB], panes, { rp: idRp });
+  assert.equal(m[0].pane.id, 't5'); assert.equal(m[0].how, 'pane id');
+  assert.equal(m[1].pane.id, '%2'); assert.equal(m[1].how, 'cwd + label');
+  // two candidate tabs: never guess
+  const amb = matchRecords([recB], [{ connector: 'tmux', id: '%2', cwd: '/w/b', label: 's:0.0' }, { connector: 'tmux', id: '%3', cwd: '/w/b', label: 's:0.0' }], { rp: idRp });
+  assert.match(amb[0].reason, /not guessing/);
+  assert.match(matchRecords([recB], [], { rp: idRp })[0].reason, /no matching tab/);
+  // one pane is never given to two records
+  const twins = matchRecords([R2(ID1, { cwd: '/w/b', pane: { connector: 'tmux', id: '%1', label: 's:0.0' } }), recB], [{ connector: 'tmux', id: '%2', cwd: '/w/b', label: 's:0.0' }], { rp: idRp });
+  assert.equal(twins[0].pane.id, '%2'); assert.equal(twins[1].pane, null);
+  assert.equal(stripZz('Space / 💤 agent'), 'Space / agent');
+});
+
+test('repark: already-showing check (same boot + same pane + same shell pid)', () => {
+  const parked = Date.parse('2026-11-20T11:46:35.445Z');
+  const rec = R2(ID1, { pane: { connector: 'tmux', id: '%1', shellPid: 50 } });
+  assert.equal(alreadyShowing(rec, { connector: 'tmux', id: '%1', shellPid: 50 }, parked - 1), true);
+  assert.equal(alreadyShowing(rec, { connector: 'tmux', id: '%1', shellPid: 77 }, parked - 1), false); // new shell
+  assert.equal(alreadyShowing(rec, { connector: 'tmux', id: '%1', shellPid: 50 }, parked + 1), false); // rebooted
+  assert.equal(alreadyShowing(R2(ID1), { connector: 'herdr', id: 't5', shellPid: 9 }, parked - 1), true); // 0.1 record: assume yes
+});
+
+test('repark: dry run types nothing; --apply types the session line, updates tty/pane, only at a shell', () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'snz-rp-'));
+  const env = { AGENT_SNOOZE_HOME: home, AGENT_SNOOZE_TMUX: '/fake/tmux' };
+  const rec = writeParked(R2(ID1, { cwd: '/w/a', pane: { connector: 'tmux', id: '%1', label: 's:0.0', shellPid: 1 } }), env);
+  const rec2 = writeParked(R2(ID2, { cwd: '/w/b', pane: { connector: 'tmux', id: '%7', label: 's:1.0', shellPid: 1 } }), env);
+  const panes = [
+    { connector: 'tmux', id: '%4', shellPid: 900, tty: '/dev/ttys010', cwd: '/w/a', label: 's:0.0', current: 'zsh' },
+    { connector: 'tmux', id: '%5', shellPid: 901, tty: '/dev/ttys011', cwd: '/w/b', label: 's:1.0', current: 'vim' },
+  ];
+  const calls = [];
+  const fakeRun = (cmd, args) => {
+    calls.push(args.join(' '));
+    if (args[0] === 'display-message' && args.includes('#{pane_current_command}')) return { ok: true, stdout: args.includes('%5') ? 'vim\n' : 'zsh\n', stderr: '' };
+    if (args[0] === 'display-message') return { ok: true, stdout: '', stderr: '' };
+    return { ok: true, stdout: '', stderr: '' };
+  };
+  const log = [];
+  const ps = parsePs(' 900 1 0 100 ttys010 -zsh\n 901 1 0 100 ttys011 -zsh\n');
+  reparkRun({ records: [rec, rec2], panes, procs: ps, env, run: fakeRun, log: (l) => log.push(l), apply: false, boot: 0 });
+  assert.ok(!calls.some((c) => c.startsWith('send-keys')), 'dry run types nothing');
+  assert.ok(log.some((l) => /WOULD-REPARK claude 11111111 .*tmux %4/.test(l)));
+  assert.ok(log.some((l) => /SKIP claude 66666666 .*not at a plain shell \(vim\)/.test(l)));
+  calls.length = 0;
+  reparkRun({ records: [rec, rec2], panes, procs: ps, env, run: fakeRun, log: (l) => log.push(l), apply: true, boot: 0 });
+  const typed = calls.find((c) => c.startsWith('send-keys -t %4 -l'));
+  assert.ok(typed && typed.includes(`--session claude-${ID1}`), typed);
+  const after = findParked(ID1, env);
+  assert.equal(after.tty, '/dev/ttys010'); assert.equal(after.pane.id, '%4'); assert.equal(after.pane.shellPid, 900);
+  assert.ok(after.reparkedAt);
+  assert.equal(findParked(ID2, env).pane.id, '%7'); // untouched
+  fs.rmSync(home, { recursive: true });
+});
+
+// ---------- tab marks ----------
+import tmuxConn from '../src/terminals/tmux.js';
+import herdrConn, { parseAppTabs } from '../src/terminals/herdr.js';
+
+test('tab mark: tmux renames a single-pane window and restores it (automatic-rename back on)', () => {
+  const env = { AGENT_SNOOZE_TMUX: '/fake/tmux' };
+  const calls = [];
+  let name = 'zsh';
+  const r = (cmd, args) => {
+    calls.push(args);
+    if (args[0] === 'display-message' && args[args.length - 1].includes('window_panes')) return { ok: true, stdout: `@3\u001f${name}\u001f1\u001f1\n`, stderr: '' };
+    if (args[0] === 'display-message') return { ok: true, stdout: name + '\n', stderr: '' };
+    if (args[0] === 'rename-window') { name = args[3]; return { ok: true, stdout: '', stderr: '' }; }
+    return { ok: true, stdout: '', stderr: '' };
+  };
+  const mark = tmuxConn.mark({ id: '%1' }, { label: 'my-agent' }, { run: r, env });
+  assert.deepEqual(mark, { kind: 'tmux-window', windowId: '@3', orig: 'zsh', auto: true, shown: '💤 my-agent' });
+  assert.equal(name, '💤 my-agent');
+  assert.equal(tmuxConn.unmark({}, mark, { run: r, env }), true);
+  assert.deepEqual(calls[calls.length - 1], ['set-option', '-w', '-t', '@3', 'automatic-rename', 'on']);
+  name = 'renamed by user';
+  assert.equal(tmuxConn.unmark({}, mark, { run: r, env }), false);
+});
+
+test('tab mark: herdr renames a named single-terminal tab via herdr-app and restores it', () => {
+  const env = { AGENT_SNOOZE_HERDR: '/fake/hc', AGENT_SNOOZE_HERDR_APP: '/fake/app' };
+  let tabName = 'agent-a';
+  const lsJson = (terms = ['t5']) => JSON.stringify({ spaces: [{ id: 'sp1', name: 'S', tabs: [{ id: 'tb1', name: tabName, terminals: terms.map((t) => ({ terminal: t })) }] }] });
+  let terms = ['t5'];
+  const renames = [];
+  const r = (cmd, args) => {
+    if (cmd === '/fake/app' && args[0] === 'ls') return { ok: true, stdout: lsJson(terms), stderr: '' };
+    if (cmd === '/fake/app' && args[0] === 'do') { renames.push(args[args.length - 1]); tabName = args[args.length - 1]; return { ok: true, stdout: '{"ok":true}', stderr: '' }; }
+    return { ok: false, stdout: '', stderr: 'unexpected' };
+  };
+  assert.deepEqual(parseAppTabs(lsJson()), [{ id: 'tb1', name: 'agent-a', terminals: ['t5'] }]);
+  const mark = herdrConn.mark({ id: 't5', tabId: 'tb1' }, {}, { run: r, env });
+  assert.deepEqual(mark, { kind: 'herdr-tab', tabId: 'tb1', orig: 'agent-a', shown: '💤 agent-a' });
+  assert.equal(herdrConn.unmark({}, mark, { run: r, env }), true);
+  assert.deepEqual(renames, ['💤 agent-a', 'agent-a']);
+  terms = ['t5', 't6']; // shared tab: leave it alone
+  assert.equal(herdrConn.mark({ id: 't5', tabId: 'tb1' }, {}, { run: r, env }), null);
+});
+
+// ---------- schedule ----------
+import { plistText, cronLine, LABEL, schedule as scheduleCmd } from '../src/schedule.js';
+
+test('schedule: LaunchAgent plist runs absolute node + script daily at 10:00, logs to the state dir', () => {
+  const xml = plistText({ days: 3, execPath: '/usr/local/bin/node', bin: '/x/bin/agent-snooze.js', env: { PATH: '/usr/bin:/a&b', AGENT_SNOOZE_HOME: '/h/.as' } });
+  assert.equal(LABEL, 'dev.agent-snooze.daily');
+  assert.match(xml, /<string>\/usr\/local\/bin\/node<\/string>\s*<string>\/x\/bin\/agent-snooze.js<\/string>\s*<string>--apply<\/string>\s*<string>--days<\/string>\s*<string>3<\/string>/);
+  assert.match(xml, /<key>Hour<\/key>\s*<integer>10<\/integer>\s*<key>Minute<\/key>\s*<integer>0<\/integer>/);
+  assert.match(xml, /\/h\/.as\/daily.log/);
+  assert.match(xml, /\/usr\/bin:\/a&amp;b/);
+  if (spawnSync('plutil', ['-help']).error === undefined) {
+    const f = path.join(os.tmpdir(), `snz-${process.pid}.plist`);
+    fs.writeFileSync(f, xml);
+    assert.equal(spawnSync('plutil', ['-lint', f]).status, 0, 'plist is valid');
+    fs.unlinkSync(f);
+  }
+  assert.equal(cronLine({ days: 3, execPath: '/usr/bin/node', bin: '/x/a.js', env: { AGENT_SNOOZE_HOME: '/h' } }), `0 10 * * * '/usr/bin/node' '/x/a.js' '--apply' '--days' '3' >> '/h/daily.log' 2>&1`);
+});
+
+test('schedule: on/off/status with a fake launchctl and a temp home (macOS path), cron line elsewhere', () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'snz-sch-'));
+  const env = { AGENT_SNOOZE_HOME: path.join(home, '.as'), PATH: '/usr/bin' };
+  const calls = [];
+  let loaded = false;
+  const r = (cmd, args) => {
+    calls.push([cmd, ...args]);
+    if (args[0] === 'bootstrap') loaded = true;
+    if (args[0] === 'bootout') loaded = false;
+    if (args[0] === 'print') return { ok: loaded, stdout: '', stderr: '' };
+    return { ok: true, stdout: '', stderr: '' };
+  };
+  const out = [];
+  assert.equal(scheduleCmd('on', { platform: 'darwin', run: r, env, home, out: (l) => out.push(l) }), 0);
+  const file = path.join(home, 'Library', 'LaunchAgents', 'dev.agent-snooze.daily.plist');
+  assert.ok(fs.existsSync(file));
+  assert.ok(calls.some((c) => c[1] === 'bootstrap'));
+  scheduleCmd('status', { platform: 'darwin', run: r, env, home, out: (l) => out.push(l) });
+  assert.match(out.join('\n'), /on: daily at 10:00/);
+  scheduleCmd('off', { platform: 'darwin', run: r, env, home, out: (l) => out.push(l) });
+  assert.ok(!fs.existsSync(file));
+  out.length = 0;
+  scheduleCmd('status', { platform: 'darwin', run: r, env, home, out: (l) => out.push(l) });
+  assert.equal(out[0], 'off');
+  out.length = 0;
+  scheduleCmd('on', { platform: 'linux', run: r, env, home, out: (l) => out.push(l) });
+  assert.match(out[0], /crontab -e[\s\S]*0 10 \* \* \*/);
+  fs.rmSync(home, { recursive: true });
+});
+
+test('parseArgs: new commands', () => {
+  assert.equal(parseArgs(['parked', '--json']).cmd, 'parked');
+  assert.equal(parseArgs(['parked', '--json']).json, true);
+  assert.equal(parseArgs(['list']).cmd, 'parked');
+  const ip = parseArgs(['is-parked', ID1]);
+  assert.equal(ip.cmd, 'is-parked'); assert.equal(ip.arg, ID1);
+  const rp = parseArgs(['repark', '--apply']);
+  assert.equal(rp.cmd, 'repark'); assert.equal(rp.apply, true);
+  const sc = parseArgs(['schedule', 'on', '--days', '5']);
+  assert.equal(sc.cmd, 'schedule'); assert.equal(sc.arg, 'on'); assert.equal(sc.days, 5);
+  const w = parseArgs(['wake', '--emit', '--now', '--session', `claude-${ID1}`]);
+  assert.equal(w.session, `claude-${ID1}`);
+  assert.equal(parseArgs(['wake', '--dismiss', '--session', 'x']).dismiss, true);
 });
