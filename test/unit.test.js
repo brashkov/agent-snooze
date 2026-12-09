@@ -1311,10 +1311,10 @@ test('repark: will not type into a tab where an agent runs (even if the connecto
 test('cmux: on by default inside cmux, opt-out env, hint outside cmux says "run from a cmux tab"', () => {
   const env = { PATH: '', AGENT_SNOOZE_CMUX: '/bin/cmux', CMUX_SURFACE_ID: 'x', AGENT_SNOOZE_HOME: fs.mkdtempSync(path.join(os.tmpdir(), 'as-')) };
   const run = (cmd) => ({ ok: cmd === 'pgrep', stdout: '1\n', stderr: '' });
-  assert.equal(cmux.available({ run, env }), false, 'opt-in again since 0.3.1');
+  assert.equal(cmux.available({ run, env }), true, 'on by default since 0.3.3');
   assert.equal(cmux.available({ run, env: { ...env, AGENT_SNOOZE_EXPERIMENTAL_CMUX: '1' } }), true);
   assert.equal(cmux.available({ run, env: { ...env, AGENT_SNOOZE_DISABLE_CMUX: '1' } }), false);
-  assert.equal(cmux.available({ run, env: { ...env, AGENT_SNOOZE_EXPERIMENTAL_CMUX: '0' } }), false);
+  assert.equal(cmux.available({ run, env: { ...env, AGENT_SNOOZE_EXPERIMENTAL_CMUX: '0' } }), true, 'old flag ignored');
 });
 
 test('matchRecords (cmux): renamed surface ids match by tab name + cwd; 💤 prefix ignored; collisions and wrong-name id reuse are skipped', () => {

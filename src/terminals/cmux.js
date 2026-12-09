@@ -14,7 +14,7 @@
 //   session's own process must carry that surface id. Any doubt -> nothing is done to the tab (`ABORT-PARK: cannot
 //   verify cmux tab`), the caller falls back to the TTY message.
 //
-// Opt-in (AGENT_SNOOZE_EXPERIMENTAL_CMUX=1) until Boris's live tests pass with this version.
+// On by default since 0.3.3 (0.3.2 surface-id matching verified live). Opt out with AGENT_SNOOZE_DISABLE_CMUX=1.
 // Socket limit: cmux's socket defaults to mode "cmuxOnly": only processes spawned INSIDE a cmux terminal may
 // connect. From anywhere else every call fails with "Broken pipe". So available() is true only inside cmux
 // (or with CMUX_SOCKET_MODE=allowAll + AGENT_SNOOZE_CMUX_ALLOW_ALL=1); otherwise one log hint + TTY fallback.
@@ -210,7 +210,7 @@ export default {
     if (!bin(env)) return false;
     if (env.AGENT_SNOOZE_DISABLE_CMUX === '1') return false;
     // Opt-in until the 0.3.2 live tests pass (0.3.0 acted on the wrong tab).
-    if (insideCmux(env)) return env.AGENT_SNOOZE_EXPERIMENTAL_CMUX === '1';
+    if (insideCmux(env)) return true;
     if (!hinted && run('pgrep', ['-x', 'cmux'], { env }).ok) { hinted = true; makeLogger({ mode: 'WARN', env })(HINT); }
     return false;
   },

@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.3.3
+
+- cmux is on by default again. 0.3.2's tab matching (cmux tab id from each process's environment, verified before any action) passed the live test with a real Claude: right tab, no relaunch, `💤 <name>` tab title, Enter resumes the same session. Opt out with `AGENT_SNOOZE_DISABLE_CMUX=1`.
+- Summary of the 0.2.1 to 0.3.2 fixes: clean `💤 <name>` tab titles instead of the typed command (0.2.1); cmux custom tab names kept as `💤 <name>` (0.2.2, 0.2.3); never type into a tab where an agent is running (0.2.4); cmux tabs matched by tab id only, never by tty (0.3.2).
+
 ## 0.3.2
 
 - Safety fix (cmux): 0.3.0 mapped a session to the wrong cmux tab. cmux's saved session file and `cmux tree --json` keep the tty a tab had before a cmux relaunch; ttys are reused, so a new tab on ttys050 matched a restored tab saved as ttys050 (really on ttys041). agent-snooze then cleared that tab's resume binding and typed the wait line into the claude running there (the 0.2.4 plain-shell check looked at the session's own tty, not the tab it typed into).
