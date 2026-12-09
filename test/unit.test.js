@@ -1003,7 +1003,7 @@ test('wake line with a cmux tab name: cmux rename-tab before and after Enter, on
     const r = spawnSync(sh, ['-c', line], { input: '\n', encoding: 'utf8', env });
     assert.equal(r.status, 0, r.stderr);
     assert.match(r.stdout, /RESUMED/);
-    assert.equal(fs.readFileSync(log, 'utf8'), "rename-tab\n💤 D'D\n----\nrename-tab\nD'D\n----\n", `${sh}: set then restore`);
+    assert.equal(fs.readFileSync(log, 'utf8'), "rename-tab\n--surface\nS1\n💤 D'D\n----\nrename-tab\n--surface\nS1\nD'D\n----\n", `${sh}: set then restore`);
     // outside cmux: no cmux call at all
     fs.rmSync(log, { force: true });
     const { CMUX_SURFACE_ID: _x, ...clean } = env;
@@ -1014,6 +1014,6 @@ test('wake line with a cmux tab name: cmux rename-tab before and after Enter, on
     assert.equal(r3.status, 0, r3.stderr); assert.ok(!/not found|No such/i.test(r3.stderr + r3.stdout.replace(/RESUMED/, '')));
   }
   assert.ok(!wakeTypedLine(recFor('x'), 'posix', 'C').includes('rename-tab'), 'no tab name, no cmux call');
-  assert.match(wakeTypedLine(rec, 'fish', 'C'), /if test -n "\$CMUX_SURFACE_ID"; begin; cmux rename-tab '💤 D\\'D'; or /);
+  assert.match(wakeTypedLine(rec, 'fish', 'C'), /if test -n "\$CMUX_SURFACE_ID"; begin; cmux rename-tab --surface "\$CMUX_SURFACE_ID" '💤 D\\'D'; or /);
   fs.rmSync(dir, { recursive: true });
 });

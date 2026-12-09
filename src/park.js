@@ -76,13 +76,13 @@ export function wakeTypedLine(rec, kind = 'posix', cmd = selfCommand()) {
   return `${head}; ${setTab}read -r _; ${restore}; ${backTab}eval "$(${cmd} wake --emit --now${sess})"`;
 }
 export const CMUX_APP_BIN = '/Applications/cmux.app/Contents/Resources/bin/cmux';
-/** Statement + "; " that renames the cmux tab we run in. Quiet, never fails the line, does nothing outside cmux. */
+/** Statement + "; " that renames the cmux tab we run in (explicit --surface: without it cmux renames the FOCUSED tab). Quiet, never fails the line, does nothing outside cmux. */
 function cmuxRename(title, kind) {
   const t = kind === 'fish' ? fishQ(title) : q(title);
   const app = kind === 'fish' ? fishQ(CMUX_APP_BIN) : q(CMUX_APP_BIN);
   return kind === 'fish'
-    ? `if test -n "$CMUX_SURFACE_ID"; begin; cmux rename-tab ${t}; or ${app} rename-tab ${t}; end >/dev/null 2>&1; end; `
-    : `if [ -n "$CMUX_SURFACE_ID" ]; then { cmux rename-tab ${t} || ${app} rename-tab ${t}; } >/dev/null 2>&1; fi; `;
+    ? `if test -n "$CMUX_SURFACE_ID"; begin; cmux rename-tab --surface "$CMUX_SURFACE_ID" ${t}; or ${app} rename-tab --surface "$CMUX_SURFACE_ID" ${t}; end >/dev/null 2>&1; end; `
+    : `if [ -n "$CMUX_SURFACE_ID" ]; then { cmux rename-tab --surface "$CMUX_SURFACE_ID" ${t} || ${app} rename-tab --surface "$CMUX_SURFACE_ID" ${t}; } >/dev/null 2>&1; fi; `;
 }
 /** Bare when it is plainly safe (session ids are uuids), else quoted. */
 const safeArg = (s, kind) => (/^[\w.-]+$/.test(s) ? s : kind === 'fish' ? fishQ(s) : q(s));

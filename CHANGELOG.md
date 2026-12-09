@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.2.3
+
+- cmux: rename the tab the session runs in (`--surface $CMUX_SURFACE_ID`). Without it cmux renamed the focused tab instead.
+
 ## 0.2.2
 
 - cmux: a tab you named (e.g. "DD") now reads `💤 DD` while asleep and `DD` again after Enter. cmux ignores OSC titles on renamed tabs, so the wait line runs `cmux rename-tab` itself (inside the tab, quiet, never fails the line; only when `CMUX_SURFACE_ID` is set). The name is read from cmux's saved session file by tty.
