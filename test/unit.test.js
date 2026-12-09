@@ -300,7 +300,7 @@ test('available(): false when the app is not running, never launches', () => {
 // ---------- Kitty, WezTerm, cmux ----------
 import kitty, { parseKittyLs, kittySockets } from '../src/terminals/kitty.js';
 import wezterm, { parseWeztermList } from '../src/terminals/wezterm.js';
-import cmux, { parseCmuxTree } from '../src/terminals/cmux.js';
+import cmux, { treeInfo, buildPanes, scanSurfaces, verifyPane, cmuxEnvOf } from '../src/terminals/cmux.js';
 
 test('kitty: ls parsed, tty from shell pid via ps, foreground = non-shell process', () => {
   const procs = new Map([[300, { tty: '/dev/ttys010' }], [310, { tty: '/dev/ttys011' }]]);
@@ -344,28 +344,175 @@ test('wezterm: tty_name maps panes, pane without tty stays unmapped, typeLine pi
   assert.equal(seen[2], '/s/gui-sock-1');
 });
 
-test('cmux: tolerant tree parse keeps only terminals with a tty', () => {
-  const panes = parseCmuxTree(fx('cmux-tree.json'));
-  assert.equal(panes.length, 1);
-  assert.deepEqual(panes[0], { connector: 'cmux', id: 'surface:1', tty: '/dev/ttys014', shellPid: null, foregroundPid: null, current: null, label: 'my tab', busy: null, workspace: 'workspace:1' });
-  assert.deepEqual(parseCmuxTree('not json'), []);
+// A fake macOS process table where every process carries the CMUX_SURFACE_ID of the tab it runs in.
+// procs: [{ pid, tty, stat, comm, args?, surf, ws? }]. Answers ps axeww / ps eww -p / ps -t; cmux calls are recorded.
+const SA = 'AAAAAAAA-0000-4000-8000-000000000001';   // test tab
+const SB = 'BBBBBBBB-0000-4000-8000-000000000002';   // the user's real tab
+function cmuxWorld(procs, { tree = null, failCmux = false } = {}) {
+  const cmuxCalls = [];
+  const line = (p) => `${p.pid} ${p.ppid || 1} ${p.tty} ${p.args || p.comm} ${p.surf ? `CMUX_SURFACE_ID=${p.surf} CMUX_WORKSPACE_ID=${p.ws || 'CCCCCCCC-0000-4000-8000-000000000003'}` : ''} HOME=/h`;
+  const run = (cmd, args) => {
+    const ok = (stdout) => ({ ok: true, stdout, stderr: '' });
+    if (cmd === 'ps') {
+      if (args[0] === 'axeww') return ok(procs.map(line).join('\n') + '\n');
+      if (args[0] === 'eww') { const p = procs.find((x) => String(x.pid) === args.at(-1)); return p ? ok(line(p).replace(/^\S+ \S+ \S+ /, '') + '\n') : { ok: false, stdout: '', stderr: '' }; }
+      const ti = args.indexOf('-t');
+      const rows = procs.filter((p) => ti >= 0 && p.tty === args[ti + 1]);
+      const fmt = args[args.indexOf('-o') + 1];
+      const f = { 'pid=,stat=,comm=': (p) => `${p.pid} ${p.stat} ${p.comm}`, 'pid=,args=': (p) => `${p.pid} ${p.args || p.comm}`,
+        'stat=,comm=': (p) => `${p.stat} ${p.comm}`, 'pid=,comm=': (p) => `${p.pid} ${p.comm}` }[fmt];
+      return ok(rows.map(f).join('\n') + '\n');
+    }
+    if (cmd === 'pgrep') return { ok: false, stdout: '', stderr: '' };
+    cmuxCalls.push(args);
+    if (args[0] === 'tree') return tree ? ok(JSON.stringify(tree)) : { ok: false, stdout: '', stderr: 'x' };
+    return failCmux ? { ok: false, stdout: '', stderr: 'Broken pipe' } : ok('');
+  };
+  return { run, cmuxCalls, procs };
+}
+
+test('cmux: env parse, live surface scan, tree info only by the surface\'s own UUID', () => {
+  assert.deepEqual(cmuxEnvOf(`zsh CMUX_SURFACE_ID=${SA.toLowerCase()} CMUX_WORKSPACE_ID=nope`), { surface: SA, workspace: null });
+  assert.deepEqual(cmuxEnvOf('zsh HOME=/h'), { surface: null, workspace: null });
+  const w = cmuxWorld([{ pid: 10, tty: 'ttys050', stat: 'Ss', comm: '-zsh', surf: SA }, { pid: 11, tty: 'ttys050', stat: 'S+', comm: 'claude', surf: SA },
+    { pid: 20, tty: '??', stat: 'S', comm: 'node', surf: SB }]);
+  const m = scanSurfaces({ run: w.run });
+  assert.deepEqual([...m.keys()], [SA], 'no-tty processes ignored');
+  assert.deepEqual([...m.get(SA).ttys], ['/dev/ttys050']);
+  const info = treeInfo({ workspaces: [{ id: 'CCCCCCCC-0000-4000-8000-000000000003', title: 'WS title', selected_surface_id: SB, panes: [{ surfaces: [
+    { ref: 'surface:18', id: SA.toLowerCase(), title: 'SNZ-RP', tty: '/dev/ttys041', type: 'terminal' },
+    { ref: 'surface:11', title: 'no uuid', tty: '/dev/ttys050', type: 'terminal' }] }] }] });
+  assert.deepEqual([...info.keys()], [SA], 'workspace node and uuid-less surface never keyed; selected_surface_id ignored');
+  assert.equal(info.get(SA).ref, 'surface:18'); assert.equal(info.get(SA).title, 'SNZ-RP');
+  assert.deepEqual(treeInfo('not json').size, 0);
 });
 
-test('cmux: unavailable outside cmux (cmuxOnly socket) with a log hint; typeLine sends text then Enter', () => {
+test('cmux: unavailable outside cmux (cmuxOnly socket) with a log hint; typeLine verifies, then sends text + Enter to the surface UUID', () => {
   const env = { PATH: '', AGENT_SNOOZE_CMUX: '/bin/cmux', AGENT_SNOOZE_HOME: fs.mkdtempSync(path.join(os.tmpdir(), 'as-')) };
   const run = (cmd) => ({ ok: cmd === 'pgrep', stdout: '1\n', stderr: '' });
   assert.equal(cmux.available({ run, env: { ...env, AGENT_SNOOZE_DISABLE_CMUX: '1', CMUX_SURFACE_ID: 'x' } }), false, 'opt-out');
   assert.equal(cmux.available({ run, env }), false);
   assert.match(fs.readFileSync(path.join(env.AGENT_SNOOZE_HOME, 'agent-snooze.log'), 'utf8'), /run from a cmux tab/);
   assert.equal(cmux.available({ run, env: { ...env, CMUX_SURFACE_ID: 'x', AGENT_SNOOZE_EXPERIMENTAL_CMUX: '1' } }), true);
-  const seen = [];
-  const rec = (cmd, args) => { seen.push(args); return { ok: true, stdout: '', stderr: '' }; };
-  assert.deepEqual(cmux.typeLine({ id: 'surface:1' }, 'echo hi', { run: rec, env }), { ok: true });
-  assert.deepEqual(seen, [['send', '--surface', 'surface:1', '--', 'echo hi'], ['send-key', '--surface', 'surface:1', 'enter']]);
-  seen.length = 0;
-  cmux.typeLine({ id: 'surface:2', workspace: 'workspace:3' }, 'x', { run: rec, env });
-  assert.deepEqual(seen[0], ['send', '--surface', 'surface:2', '--workspace', 'workspace:3', '--', 'x'], 'pins the workspace when known');
+  const w = cmuxWorld([{ pid: 10, tty: 'ttys050', stat: 'Ss+', comm: '-zsh', surf: SA }]);
+  const pane = { connector: 'cmux', id: SA, tty: '/dev/ttys050', workspace: 'CCCCCCCC-0000-4000-8000-000000000003' };
+  assert.deepEqual(cmux.typeLine(pane, 'echo hi', { run: w.run, env }), { ok: true });
+  assert.deepEqual(w.cmuxCalls, [['send', '--surface', SA, '--workspace', pane.workspace, '--', 'echo hi'], ['send-key', '--surface', SA, '--workspace', pane.workspace, 'enter']]);
+  w.cmuxCalls.length = 0;
+  const r = cmux.typeLine({ connector: 'cmux', id: 'surface:2', tty: '/dev/ttys050' }, 'x', { run: w.run, env });
+  assert.equal(r.ok, false); assert.match(r.error, /ABORT-PARK: cannot verify cmux tab/); assert.equal(w.cmuxCalls.length, 0, 'a short ref is never trusted');
   assert.ok(TERMINALS.includes(kitty) && TERMINALS.includes(wezterm) && TERMINALS.includes(cmux));
+});
+
+test('cmux SAFETY: the 0.3.0 incident. A stale saved file + stale tree tty can never put a session on another tab', () => {
+  // Live truth: test tab A on ttys050 (shell + the test claude 73305). User tab B ("App Idea") on ttys041 runs claude 68950.
+  // Stale: cmux's saved file says "App Idea" is on ttys050; the tree also reports ttys050 for B (restored tab).
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'snz-stale-'));
+  const sessionFile = path.join(home, 'session.json');
+  fs.writeFileSync(sessionFile, JSON.stringify({ windows: [{ tabManager: { workspaces: [{ panels: [
+    { id: SB, ttyName: 'ttys050', customTitle: 'App Idea', directory: '/Users/bo/orion' },
+    { id: SA, ttyName: 'ttys099', customTitle: 'SNZ-RP', directory: '/t' },
+  ] }] } }] }));
+  const env = { AGENT_SNOOZE_HOME: home, AGENT_SNOOZE_CMUX: '/fake/cmux', AGENT_SNOOZE_CMUX_SESSION_FILE: sessionFile, PATH: '' };
+  const tree = { windows: [{ workspaces: [{ panes: [{ surfaces: [
+    { ref: 'surface:11', id: SB, title: 'App Idea', tty: '/dev/ttys050', type: 'terminal' },
+    { ref: 'surface:18', id: SA, title: 'SNZ-RP', tty: '/dev/ttys050', type: 'terminal' }] }] }] }] };
+  // macOS hides the env of tab shells (children of the setuid login); only their children show CMUX_SURFACE_ID.
+  const procs = [
+    { pid: 900, tty: 'ttys050', stat: 'Ss', comm: '-zsh' }, { pid: 73305, ppid: 900, tty: 'ttys050', stat: 'S+', comm: 'claude', surf: SA },
+    { pid: 800, tty: 'ttys041', stat: 'Ss', comm: '-zsh' }, { pid: 68950, ppid: 800, tty: 'ttys041', stat: 'S+', comm: 'claude', surf: SB },
+  ];
+  const w = cmuxWorld(procs, { tree });
+  const panes = cmux.listPanes({ run: w.run, env });
+  const p50 = findPane({ pid: 73305, tty: '/dev/ttys050' }, panes);
+  assert.equal(p50.id, SA, 'ttys050 belongs to the test tab by the processes\' own env');
+  assert.equal(p50.tabName, 'SNZ-RP', 'name looked up by surface id, never by tty');
+  assert.equal(panes.find((p) => p.id === SB).tty, '/dev/ttys041');
+  assert.equal(p50.shellPid, 900, 'the tab shell is the ancestor of the process that carries the id');
+  // full snooze: every cmux call targets A only, the record names A / SNZ-RP
+  let killed = false;
+  const logs = [], ttyWrites = [];
+  const c = { session: { agent: 'claude', pid: 73305, sessionId: '9f09bdf4-e583-40b8-a6be-0e7bda11233b', tty: '/dev/ttys050', cwd: '/t' }, pane: p50,
+    adapter: { resumeCommand: (s) => ({ argv: ['claude', '--resume', s.sessionId], cwd: '/t' }), recheck: () => null }, idle: 0, memMb: 1 };
+  const res = snoozeOne(c, { procs: new Map(), env, log: (l) => logs.push(l), run: w.run, isAlive: () => !killed,
+    close: () => { killed = true; procs.splice(procs.findIndex((p) => p.pid === 73305), 1); procs[0].stat = 'Ss+'; return { ok: true, ms: 0 }; },
+    sleep: () => {}, waitMs: 0, stableMs: 0, writeTty: (d, t) => { ttyWrites.push(d); return true; } });
+  assert.equal(res.ok, true, logs.join('\n')); assert.equal(res.method, 'cmux');
+  assert.ok(w.cmuxCalls.filter((a) => a[0] !== 'tree').length >= 3);
+  for (const a of w.cmuxCalls.filter((x) => x[0] !== 'tree')) {
+    assert.equal(a[a.indexOf('--surface') + 1], SA, `cmux ${a[0]} targets the test tab`);
+    assert.ok(!a.join(' ').includes(SB) && !a.includes('surface:11'));
+  }
+  const line = w.cmuxCalls.find((a) => a[0] === 'send').at(-1);
+  assert.match(line, /💤 SNZ-RP/); assert.ok(!line.includes('App Idea'));
+  assert.equal(findParked('9f09bdf4', env).tabName, 'SNZ-RP');
+  fs.rmSync(home, { recursive: true });
+});
+
+test('cmux SAFETY: pane that does not match the session\'s own surface -> ABORT-PARK, nothing done to any tab, tty message', () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'snz-mis-'));
+  const env = { AGENT_SNOOZE_HOME: home, AGENT_SNOOZE_CMUX: '/fake/cmux', AGENT_SNOOZE_CMUX_SESSION_FILE: path.join(home, 'none'), PATH: '' };
+  // The session (pid 73305) runs on ttys050 in surface A, at a shell after the kill. A wrong mapping hands us pane B,
+  // whose real tab runs a live claude. Nothing may be cleared or typed anywhere.
+  const procs = [
+    { pid: 900, tty: 'ttys050', stat: 'Ss', comm: '-zsh' }, { pid: 73305, ppid: 900, tty: 'ttys050', stat: 'S+', comm: 'claude', surf: SA },
+    { pid: 800, tty: 'ttys041', stat: 'Ss', comm: '-zsh' }, { pid: 68950, ppid: 800, tty: 'ttys041', stat: 'S+', comm: 'claude', surf: SB },
+  ];
+  for (const wrong of [{ connector: 'cmux', id: SB, tty: '/dev/ttys050', label: 'App Idea', tabName: 'App Idea' },   // stale tty
+    { connector: 'cmux', id: SB, tty: '/dev/ttys041', label: 'App Idea', tabName: 'App Idea' },                          // right tty for B, wrong session
+    { connector: 'cmux', id: 'surface:11', tty: '/dev/ttys050', label: 'App Idea' }]) {                                  // a ref, not a live id
+    const w = cmuxWorld(procs.map((p) => ({ ...p })));
+    let killed = false;
+    const logs = [], ttyWrites = [];
+    const c = { session: { agent: 'claude', pid: 73305, sessionId: '9f09bdf4-e583-40b8-a6be-0e7bda11233b', tty: '/dev/ttys050', cwd: '/t' }, pane: wrong,
+      adapter: { resumeCommand: (s) => ({ argv: ['claude', '--resume', s.sessionId], cwd: '/t' }), recheck: () => null }, idle: 0, memMb: 1 };
+    const res = snoozeOne(c, { procs: new Map(), env, log: (l) => logs.push(l), run: w.run, isAlive: () => !killed,
+      close: () => { killed = true; return { ok: true, ms: 0 }; }, sleep: () => {}, waitMs: 0, stableMs: 0, writeTty: (d) => { ttyWrites.push(d); return true; } });
+    assert.deepEqual(w.cmuxCalls, [], `no cmux call at all (${wrong.id} ${wrong.tty})`);
+    assert.ok(logs.some((l) => /^ABORT-PARK: cannot verify cmux tab/.test(l)), logs.join('\n'));
+    assert.equal(res.method, 'tty'); assert.deepEqual(ttyWrites, ['/dev/ttys050'], 'tty message on the session\'s own tty');
+    const rec = findParked('9f09bdf4', env);
+    assert.equal(rec.pane, null); assert.equal(rec.tabName, null); assert.ok(!JSON.stringify(rec).includes('App Idea'));
+    removeParked(rec, env);
+  }
+  fs.rmSync(home, { recursive: true });
+});
+
+test('cmux SAFETY: session tty is a plain shell but the surface we would type into runs claude -> nothing typed', () => {
+  const env = { AGENT_SNOOZE_CMUX: '/fake/cmux', PATH: '' };
+  // ttys050 (the session's tty) is a plain shell. Surface B is the target; B's claude carries B's id.
+  const procs = [
+    { pid: 900, tty: 'ttys050', stat: 'Ss+', comm: '-zsh' }, { pid: 901, ppid: 900, tty: 'ttys050', stat: 'S', comm: 'sleep', surf: SA },
+    { pid: 800, tty: 'ttys041', stat: 'Ss', comm: '-zsh' }, { pid: 68950, ppid: 800, tty: 'ttys041', stat: 'S+', comm: 'claude', surf: SB },
+  ];
+  const w = cmuxWorld(procs);
+  for (const pane of [{ connector: 'cmux', id: SB, tty: '/dev/ttys050', shellPid: 900 }, { connector: 'cmux', id: SB, tty: '/dev/ttys041', shellPid: 800 }]) {
+    const t = cmux.typeLine(pane, 'wait line', { run: w.run, env });
+    assert.equal(t.ok, false); assert.match(t.error, /ABORT-PARK: cannot verify cmux tab/);
+  }
+  assert.deepEqual(w.cmuxCalls, [], 'nothing sent to any surface');
+  assert.match(verifyPane({ connector: 'cmux', id: SB, tty: '/dev/ttys041' }, { run: w.run, forTyping: true }).why, /claude pid 68950 runs in surface/);
+  // the park gate also looks at the tab we type into, not the session's tty
+  const g = typeGate({ check: paneCheck(cmux, { connector: 'cmux', id: SB, tty: '/dev/ttys041' }, '/dev/ttys041', { run: w.run, env }), waitMs: 0, stableMs: 0, sleep: () => {} });
+  assert.equal(g.state, 'agent');
+});
+
+test('cmux SAFETY: a plain shell with nothing that shows its surface id is never a pane; the shell fallback needs the proven shell pid on the same tty', () => {
+  const w = cmuxWorld([{ pid: 900, tty: 'ttys050', stat: 'Ss+', comm: '-zsh' }]);
+  assert.deepEqual(buildPanes(scanSurfaces({ run: w.run })), [], 'restored plain shell: unprovable, so no pane (repark skips it)');
+  assert.equal(verifyPane({ connector: 'cmux', id: SA, tty: '/dev/ttys050', shellPid: 900 }, { run: w.run, forTyping: true }).ok, true, 'shell proven while the agent ran');
+  assert.equal(verifyPane({ connector: 'cmux', id: SA, tty: '/dev/ttys050', shellPid: 901 }, { run: w.run, forTyping: true }).ok, false, 'other/dead shell pid');
+  assert.equal(verifyPane({ connector: 'cmux', id: SA, tty: '/dev/ttys051', shellPid: 900 }, { run: w.run, forTyping: true }).ok, false, 'shell on another tty');
+  assert.equal(verifyPane({ connector: 'cmux', id: SA, tty: '/dev/ttys050', shellPid: 900 }, { run: w.run }).ok, false, 'not enough to clear a binding');
+  assert.equal(verifyPane({ connector: 'cmux', id: SA, tty: '/dev/ttys050' }, { run: w.run, forTyping: true }).ok, false, 'no shell pid, no proof');
+});
+
+test('cmux SAFETY: a surface id seen on two ttys (tmux/herdr started from a cmux tab) or two surfaces on one tty is never a pane', () => {
+  const m = scanSurfaces({ run: cmuxWorld([
+    { pid: 1, tty: 'ttys001', stat: 'Ss', comm: '-zsh', surf: SA }, { pid: 2, tty: 'ttys002', stat: 'Ss', comm: '-zsh', surf: SA },
+    { pid: 3, tty: 'ttys003', stat: 'Ss', comm: '-zsh', surf: SB }, { pid: 4, tty: 'ttys003', stat: 'Ss', comm: 'zsh', surf: 'DDDDDDDD-0000-4000-8000-000000000004' },
+  ]).run });
+  assert.deepEqual(buildPanes(m), []);
 });
 
 // ---------- codex adapter ----------
@@ -955,23 +1102,21 @@ test('parseArgs: new commands', () => {
 });
 
 // ---------- tab names: cmux custom title, Claude /rename, cmux rename in the wait line ----------
-import { cmuxTabName, claudeRenameName, pickLabel } from '../src/names.js';
+import { cmuxPanelsById, claudeRenameName, pickLabel } from '../src/names.js';
 
-test('cmuxTabName: finds the custom title by tty, ignores untitled tabs', () => {
+test('cmuxPanelsById: names by panel id (the surface UUID), never by tty', () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'snz-'));
   const f = path.join(dir, 'session.json');
   fs.writeFileSync(f, JSON.stringify({ windows: [{ tabManager: { workspaces: [{ panels: [
-    { ttyName: 'ttys033', customTitle: 'DD', title: 'DD' },
-    { ttyName: 'ttys034', customTitle: null, title: 'auto' },
-    { ttyName: 'ttys035', customTitle: '  ', title: 'x' },
+    { id: 'b0a13ecb-fe9a-4935-9180-40a0dc262db6', ttyName: 'ttys033', customTitle: 'DD', title: 'DD' },
+    { id: 'X2', ttyName: 'ttys034', customTitle: null, title: 'auto' },
+    { ttyName: 'ttys035', customTitle: 'no id' },
   ] }] } }] }));
-  const env = { AGENT_SNOOZE_CMUX_SESSION_FILE: f };
-  assert.equal(cmuxTabName('/dev/ttys033', env), 'DD');
-  assert.equal(cmuxTabName('ttys034', env), null);
-  assert.equal(cmuxTabName('ttys035', env), null);
-  assert.equal(cmuxTabName('ttys099', env), null);
-  assert.equal(cmuxTabName(null, env), null);
-  assert.equal(cmuxTabName('ttys033', { AGENT_SNOOZE_CMUX_SESSION_FILE: path.join(dir, 'nope') }), null);
+  const m = cmuxPanelsById({ AGENT_SNOOZE_CMUX_SESSION_FILE: f });
+  assert.equal(m.get('B0A13ECB-FE9A-4935-9180-40A0DC262DB6').customTitle, 'DD');
+  assert.equal(m.get('X2').customTitle, null);
+  assert.equal(m.size, 2, 'a panel without id is ignored');
+  assert.equal(cmuxPanelsById({ AGENT_SNOOZE_CMUX_SESSION_FILE: path.join(dir, 'nope') }).size, 0);
   fs.rmSync(dir, { recursive: true });
 });
 
@@ -1023,7 +1168,7 @@ test('wake line with a cmux tab name: cmux rename-tab before and after Enter, on
 });
 
 // ---------- 0.2.4: never type into an agent the terminal restarted ----------
-import { ttyState, typeGate, snooze as snoozeOne } from '../src/park.js';
+import { ttyState, typeGate, paneCheck, snooze as snoozeOne } from '../src/park.js';
 
 // ps -t output for a tty, as two calls: comm (pid stat comm) and args (pid args).
 const psTty = (rows) => (cmd, args) => {
@@ -1128,14 +1273,18 @@ test('RACE: no relaunch -> types once, after the shell was steady for 1.5s; befo
   fs.rmSync(r.home, { recursive: true });
 });
 
-test('cmux beforeClose: clears the tab resume binding (workspace pinned); failure is a warning, not a stop', () => {
-  const seen = [];
+test('cmux beforeClose: verifies, then clears the tab resume binding by surface UUID; failure is a warning, not a stop', () => {
   const env = { AGENT_SNOOZE_CMUX: '/bin/cmux' };
-  const ok = cmux.beforeClose({ id: 'surface:2', workspace: 'workspace:1' }, { run: (cmd, args) => { seen.push([cmd, args]); return { ok: true, stdout: '', stderr: '' }; }, env });
-  assert.deepEqual(seen[0], ['/bin/cmux', ['surface', 'resume', 'clear', '--surface', 'surface:2', '--workspace', 'workspace:1']]);
-  assert.match(ok, /cleared/);
-  const bad = cmux.beforeClose({ id: 'surface:2' }, { run: () => ({ ok: false, stdout: '', stderr: 'Broken pipe' }), env });
-  assert.match(bad, /^WARN .*Broken pipe/);
+  const procs = [{ pid: 10, tty: 'ttys050', stat: 'Ss', comm: '-zsh', surf: SA }, { pid: 11, tty: 'ttys050', stat: 'S+', comm: 'claude', surf: SA }];
+  const pane = { connector: 'cmux', id: SA, tty: '/dev/ttys050', workspace: 'CCCCCCCC-0000-4000-8000-000000000003' };
+  const w = cmuxWorld(procs);
+  assert.match(cmux.beforeClose(pane, { run: w.run, env, pid: 11 }), /cleared/);
+  assert.deepEqual(w.cmuxCalls[0], ['surface', 'resume', 'clear', '--surface', SA, '--workspace', pane.workspace]);
+  const w2 = cmuxWorld(procs);
+  assert.match(cmux.beforeClose({ ...pane, id: SB }, { run: w2.run, env, pid: 11 }), /ABORT-PARK: cannot verify cmux tab/);
+  assert.deepEqual(w2.cmuxCalls, [], 'binding of another tab is never cleared');
+  const w3 = cmuxWorld(procs, { failCmux: true });
+  assert.match(cmux.beforeClose(pane, { run: w3.run, env, pid: 11 }), /^WARN .*Broken pipe/);
   assert.match(cmux.relaunchHint, /autoResumeAgentSessions/);
 });
 
@@ -1192,60 +1341,58 @@ test('matchRecords (cmux): renamed surface ids match by tab name + cwd; 💤 pre
   assert.equal(e[0].pane.id, 'surface:20'); assert.equal(e[0].how, 'cwd + label');
 });
 
-test('cmux repark end to end with a fake cmux tree: types into the restored plain shell only; running claude and collisions skipped', () => {
+test('cmux repark end to end (live surfaces from process env): types into the restored plain shell only; running claude and collisions skipped', () => {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'snz-cx-'));
   const sessionFile = path.join(home, 'session.json');
+  const S = (n) => `0000000${n}-0000-4000-8000-00000000000${n}`;
   fs.writeFileSync(sessionFile, JSON.stringify({ windows: [{ tabManager: { workspaces: [{ panels: [
-    { ttyName: 'ttys070', customTitle: '💤 Alpha', directory: '/w/a' },
+    { id: S(7), ttyName: 'ttys999', customTitle: '💤 Alpha', directory: '/w/a' },
   ] }] } }] }));
   const env = { AGENT_SNOOZE_HOME: home, AGENT_SNOOZE_CMUX: '/fake/cmux', AGENT_SNOOZE_CMUX_SESSION_FILE: sessionFile, PATH: '' };
   const rec = (id, name, cwd, surf, tty) => writeParked(R2(id, { cwd, tabName: name, label: name, tty: `/dev/${tty}`, method: 'cmux', pane: { connector: 'cmux', id: surf, label: name, shellPid: 5 } }), env);
-  const A = rec(ID1, 'Alpha', '/w/a', 'surface:2', 'ttys010');
-  const B = rec(ID2, 'Beta', '/w/b', 'surface:3', 'ttys011');
-  const C = rec('99999999-0000-0000-0000-000000000000', 'Dup', '/w/c', 'surface:4', 'ttys012');
-  const tree = { windows: [{ workspaces: [{ ref: 'workspace:1', panes: [{ surfaces: [
-    { ref: 'surface:7', title: '💤 Alpha', tty: '/dev/ttys070', type: 'terminal', directory: '/w/a' },
-    { ref: 'surface:8', title: 'Beta', tty: '/dev/ttys071', type: 'terminal', directory: '/w/b' },
-    { ref: 'surface:9', title: 'Dup', tty: '/dev/ttys072', type: 'terminal', directory: '/w/c' },
-    { ref: 'surface:10', title: 'Dup', tty: '/dev/ttys073', type: 'terminal', directory: '/w/c' },
+  const A = rec(ID1, 'Alpha', '/w/a', S(2), 'ttys010');
+  const B = rec(ID2, 'Beta', '/w/b', S(3), 'ttys011');
+  const C = rec('99999999-0000-0000-0000-000000000000', 'Dup', '/w/c', S(4), 'ttys012');
+  const tree = { windows: [{ workspaces: [{ panes: [{ surfaces: [
+    { ref: 'surface:7', id: S(7), title: '💤 Alpha', type: 'terminal', directory: '/w/a' },
+    { ref: 'surface:8', id: S(8), title: 'Beta', type: 'terminal', directory: '/w/b' },
+    { ref: 'surface:9', id: S(9), title: 'Dup', customTitle: 'Dup', type: 'terminal', directory: '/w/c' },
+    { ref: 'surface:10', id: 'A0000000-0000-4000-8000-000000000010', title: 'Dup', customTitle: 'Dup', type: 'terminal', directory: '/w/c' },
   ] }] }] }] };
-  const rows = { ttys070: [[900, 'Ss+', '-zsh']], ttys071: [[910, 'Ss', '-zsh'], [911, 'S+', 'claude']], ttys072: [[920, 'Ss+', '-zsh']], ttys073: [[930, 'Ss+', '-zsh']] };
-  const sent = [];
-  const fakeRun = (cmd, args) => {
-    if (cmd === 'ps') {
-      const r = rows[args[1]] || [];
-      if (args.includes('pid=,args=')) return { ok: true, stdout: r.map(([p, , c]) => `${p} ${c}`).join('\n') + '\n', stderr: '' };
-      if (args.includes('pid=,comm=')) return { ok: true, stdout: r.map(([p, , c]) => `${p} ${c}`).join('\n') + '\n', stderr: '' };
-      if (args.includes('stat=,comm=')) return { ok: true, stdout: r.map(([, s, c]) => `${s} ${c}`).join('\n') + '\n', stderr: '' };
-      return { ok: true, stdout: r.map(([p, s, c]) => `${p} ${s} ${c}`).join('\n') + '\n', stderr: '' };
-    }
-    if (args[0] === 'tree') return { ok: true, stdout: JSON.stringify(tree), stderr: '' };
-    sent.push(args);
-    return { ok: true, stdout: '', stderr: '' };
-  };
-  const panes = cmux.listPanes({ run: fakeRun, env });
-  assert.deepEqual(panes.map((p) => [p.id, p.cwd, p.tabName ?? null, p.shellPid]), [
-    ['surface:7', '/w/a', '💤 Alpha', 900], ['surface:8', '/w/b', null, 910], ['surface:9', '/w/c', null, 920], ['surface:10', '/w/c', null, 930]]);
+  const procs = [
+    { pid: 900, tty: 'ttys070', stat: 'Ss+', comm: '-zsh', surf: S(7) },
+    { pid: 910, tty: 'ttys071', stat: 'Ss', comm: '-zsh', surf: S(8) }, { pid: 911, tty: 'ttys071', stat: 'S+', comm: 'claude', surf: S(8) },
+    { pid: 920, tty: 'ttys072', stat: 'Ss+', comm: '-zsh', surf: S(9) },
+    { pid: 930, tty: 'ttys073', stat: 'Ss+', comm: '-zsh', surf: 'A0000000-0000-4000-8000-000000000010' },
+  ];
+  const w = cmuxWorld(procs, { tree });
+  const sent = w.cmuxCalls;
+  const panes = cmux.listPanes({ run: w.run, env });
+  assert.deepEqual(panes.map((p) => [p.ref, p.tty, p.cwd, p.tabName ?? null, p.shellPid]), [
+    ['surface:7', '/dev/ttys070', '/w/a', '💤 Alpha', 900], ['surface:8', '/dev/ttys071', '/w/b', null, 910],
+    ['surface:9', '/dev/ttys072', '/w/c', 'Dup', 920], ['surface:10', '/dev/ttys073', '/w/c', 'Dup', 930]]);
+  // Beta's tab name for matching falls back to its label
   const log = [];
-  const go = (apply) => reparkRun({ records: [A, B, C], panes, procs: new Map(), env, run: fakeRun, log: (l) => log.push(l), apply, boot: 0, gate: { stableMs: 0, sleep: () => {} } });
+  const go = (apply) => reparkRun({ records: [A, B, C], panes, procs: new Map(), env, run: w.run, log: (l) => log.push(l), apply, boot: 0, gate: { stableMs: 0, sleep: () => {} } });
+  sent.length = 0;
   go(false);
   assert.equal(sent.length, 0, 'dry run types nothing');
-  assert.ok(log.some((l) => /WOULD-REPARK claude 11111111 .*cmux surface:7 .*matched by tab name \+ cwd/.test(l)), log.join('\n'));
+  assert.ok(log.some((l) => l.includes(`WOULD-REPARK claude 11111111 "Alpha" [cmux ${S(7)} "💤 Alpha"] matched by tab name + cwd`)), log.join('\n'));
   assert.ok(log.some((l) => /SKIP claude 66666666 .*not at a plain shell/.test(l)), 'Beta: claude still running in the tab');
   assert.ok(log.some((l) => /SKIP claude 99999999 .*2 tabs named "Dup"/.test(l)));
   go(true);
   const typedTo = sent.filter((a) => a[0] === 'send').map((a) => a[a.indexOf('--surface') + 1]);
-  assert.deepEqual(typedTo, ['surface:7'], 'typed only into the restored plain shell');
+  assert.deepEqual(typedTo, [S(7)], 'typed only into the restored plain shell');
   const line = sent.find((a) => a[0] === 'send').at(-1);
   assert.match(line, /is asleep/); assert.match(line, /rename-tab --surface "\$CMUX_SURFACE_ID" '💤 Alpha'/);
-  assert.ok(sent.some((a) => a[0] === 'send-key' && a.includes('surface:7') && a.includes('enter')));
+  assert.ok(sent.some((a) => a[0] === 'send-key' && a.includes(S(7)) && a.includes('enter')));
   const after = findParked(ID1, env);
-  assert.equal(after.pane.id, 'surface:7'); assert.equal(after.tty, '/dev/ttys070'); assert.equal(after.pane.shellPid, 900);
-  assert.equal(findParked(ID2, env).pane.id, 'surface:3', 'skipped records untouched');
-  // typing right after: the 0.2.4 gate refuses if claude appears on the restored tab's tty
-  rows.ttys070 = [[900, 'Ss', '-zsh'], [950, 'S+', 'claude']];
+  assert.equal(after.pane.id, S(7)); assert.equal(after.tty, '/dev/ttys070'); assert.equal(after.pane.shellPid, 900);
+  assert.equal(findParked(ID2, env).pane.id, S(3), 'skipped records untouched');
+  // typing right after: refused if claude appears in the restored tab
+  procs.push({ pid: 950, tty: 'ttys070', stat: 'S+', comm: 'claude', surf: S(7) }); procs[0].stat = 'Ss';
   sent.length = 0;
-  reparkRun({ records: [findParked(ID1, env)], panes, procs: new Map(), env, run: fakeRun, log: (l) => log.push(l), apply: true, force: true, boot: 0, gate: { stableMs: 0, sleep: () => {} } });
+  reparkRun({ records: [findParked(ID1, env)], panes, procs: new Map(), env, run: w.run, log: (l) => log.push(l), apply: true, force: true, boot: 0, gate: { stableMs: 0, sleep: () => {} } });
   assert.equal(sent.length, 0, 'never types into a tab running claude');
   fs.rmSync(home, { recursive: true });
 });

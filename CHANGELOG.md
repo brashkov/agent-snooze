@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.3.2
+
+- Safety fix (cmux): 0.3.0 mapped a session to the wrong cmux tab. cmux's saved session file and `cmux tree --json` keep the tty a tab had before a cmux relaunch; ttys are reused, so a new tab on ttys050 matched a restored tab saved as ttys050 (really on ttys041). agent-snooze then cleared that tab's resume binding and typed the wait line into the claude running there (the 0.2.4 plain-shell check looked at the session's own tty, not the tab it typed into).
+- cmux tabs are now identified only from live process data: the `CMUX_SURFACE_ID` in each process's environment (`ps axeww`); a tab shell joins its surface as the same-tty ancestor of a process that shows the id. Names come from the tree / saved file by surface UUID only, never by tty. A surface id on two ttys, or two surfaces on one tty, is never a pane. Commands target the surface UUID.
+- Hard verification before any cmux action (clear binding, type): the surface must live on exactly the pane's tty, no other surface may claim it, the session's process must carry that surface id, and before typing no agent may run on that tab. Any doubt: `ABORT-PARK: cannot verify cmux tab`, nothing done to the tab, tty message instead. The typing gate (all terminals) now checks the tty of the tab it types into.
+- Known limit: a restored cmux tab with only a plain shell cannot be proven, so `repark` skips it.
+- Live tests (`test/live-cmux-real.sh`, `test/live-cmux-repark.sh`): the tab reports its own surface id, the claude must carry it, and the dry run must name exactly that surface + name before `--apply`; otherwise the script stops. cmux stays opt-in (`AGENT_SNOOZE_EXPERIMENTAL_CMUX=1`) until they pass.
+
 ## 0.3.1
 
 - cmux is opt-in again (`AGENT_SNOOZE_EXPERIMENTAL_CMUX=1`): in a live test 0.3.0 matched a session to the wrong cmux tab. Fix in progress.

@@ -11,7 +11,7 @@ import { ancestors, alive, sleepMs, run as defaultRun } from './proc.js';
 import { closeProcess } from './close.js';
 import { connectorFor } from './terminals/index.js';
 import { selfCommand } from './invoke.js';
-import { cmuxTabName, claudeRenameName, pickLabel } from './names.js';
+import { claudeRenameName, pickLabel } from './names.js';
 import { findTranscript } from './agents/claude.js';
 import { writeParked, removeParked, recordKey, hookParkedFile } from './state.js';
 
@@ -176,7 +176,7 @@ export function typeGate({ check, waitMs = SHELL_WAIT_MS, stableMs = TYPE_STABLE
   }
 }
 
-/** One gate check for a pane: plain shell by ps on the tty AND by the connector. */
+/** One gate check for a pane: plain shell by ps on the tty of the tab we TYPE INTO (pane.tty, never one derived from the session) AND by the connector. */
 export function paneCheck(conn, pane, tty, ctx, { killedPid = null, isAlive = alive } = {}) {
   return () => {
     const s = ttyState(tty, { run: ctx.run, killedPid, isAlive });
@@ -212,9 +212,10 @@ export function snooze(c, {
   procs, env = process.env, log, run = defaultRun, timeoutMs,
   // injectable for tests
   isAlive = alive, close = closeProcess, connector = connectorFor, sleep = sleepMs, now = Date.now,
-  waitMs = SHELL_WAIT_MS, stableMs = TYPE_STABLE_MS,
+  waitMs = SHELL_WAIT_MS, stableMs = TYPE_STABLE_MS, writeTty = writeToTty,
 }) {
-  const { session, pane, adapter } = c;
+  const { session, adapter } = c;
+  let { pane } = c;
   const tag = `${session.agent} pid ${session.pid} ${session.sessionId.slice(0, 8)}${pane ? ` [${pane.connector} ${pane.id}]` : ''}`;
 
   // Re-check right before acting.
@@ -222,12 +223,25 @@ export function snooze(c, {
   const changed = adapter.recheck?.(session);
   if (changed) { log(`ABORT ${tag}: ${changed}`); return { ok: false }; }
 
+  // HARD RULE (0.3.2): a connector that can prove which tab the session runs in (cmux) must prove it before we touch
+  // that tab. On any doubt: nothing is done to the tab, the TTY message is used instead.
+  const vconn = pane ? connector(pane) : null;
+  if (vconn?.verify) {
+    let v;
+    try { v = vconn.verify(pane, { run, env, pid: session.pid }); } catch (e) { v = { ok: false, why: e.message }; }
+    if (!v?.ok) {
+      log(`ABORT-PARK: cannot verify cmux tab for ${tag} (${v?.why || 'unknown'}); nothing done to the tab, using the tty message`);
+      pane = null;
+    }
+  }
+
   const method = parkMethod(session, pane, procs, env, connector);
   const resume = adapter.resumeCommand(session);
   const renameName = session.name || (session.agent === 'claude' && session.home
     ? claudeRenameName(findTranscript(session.home, session.sessionId)) : null);
   const { label, tabName } = pickLabel({
-    tabName: cmuxTabName(session.tty, env), renameName, fallback: pane?.label || session.sessionId.slice(0, 8),
+    // tab name only from the live-verified pane (never cmux's saved file by tty: stale after a cmux relaunch)
+    tabName: pane?.connector === 'cmux' ? pane.tabName || null : null, renameName, fallback: pane?.label || session.sessionId.slice(0, 8),
   });
   let rec = {
     v: 2, agent: session.agent, sessionId: session.sessionId, cwd: resume.cwd, resume,
@@ -245,7 +259,7 @@ export function snooze(c, {
   const conn = method !== 'hook' && method !== 'tty' ? connector(pane) : null;
   // Stop the terminal from restarting the agent once it exits (cmux: clear the tab's resume binding).
   if (conn?.beforeClose) {
-    try { const note = conn.beforeClose(pane, ctx); if (note) log(`${tag}: ${note}`); } catch (e) { log(`WARN ${tag}: ${e.message}`); }
+    try { const note = conn.beforeClose(pane, { ...ctx, pid: session.pid }); if (note) log(`${tag}: ${note}`); } catch (e) { log(`WARN ${tag}: ${e.message}`); }
   }
 
   const closed = close(session.pid, { timeoutMs });
@@ -259,7 +273,7 @@ export function snooze(c, {
   let shown = method;
   if (conn) {
     // HARD RULE: type only into a plain shell that stayed plain for stableMs; never into an agent.
-    const g = typeGate({ check: paneCheck(conn, pane, session.tty || pane.tty, ctx, { killedPid: session.pid, isAlive }), waitMs, stableMs, sleep, now });
+    const g = typeGate({ check: paneCheck(conn, pane, pane.tty || session.tty, ctx, { killedPid: session.pid, isAlive }), waitMs, stableMs, sleep, now });
     if (g.state === 'agent') {
       removeParked(rec, env);
       log(`ABORT-PARK ${tag}: terminal relaunched the agent (${g.why}); nothing typed, parked record removed`);
@@ -267,13 +281,13 @@ export function snooze(c, {
     }
     if (g.state === 'ready') {
       const t = conn.typeLine(pane, wakeTypedLine(rec, shellKind(session, pane, procs)), ctx);
-      if (!t.ok) { log(`WARN ${tag}: typing wake command failed (${t.error}); using tty message`); shown = 'tty'; }
+      if (!t.ok) { log(t.unverified ? `${t.error} for ${tag}; nothing typed, using tty message` : `WARN ${tag}: typing wake command failed (${t.error}); using tty message`); shown = 'tty'; }
     } else {
       log(`WARN ${tag}: tab not at a steady plain shell after ${Math.round((waitMs + stableMs) / 1000)}s (${g.why}); using tty message`);
       shown = 'tty';
     }
   }
-  if (shown === 'tty' && !writeToTty(session.tty, ttyMessage(rec))) log(`WARN ${tag}: could not write to ${session.tty}`);
+  if (shown === 'tty' && !writeTty(session.tty, ttyMessage(rec))) log(`WARN ${tag}: could not write to ${session.tty}`);
   const mark = pane ? markPane(pane, rec, ctx, log) : null;
   if (shown !== method || mark) rec = writeParked({ ...rec, method: shown, mark }, env);
 
