@@ -11,6 +11,8 @@ import { ancestors, alive, sleepMs, waitFor } from './proc.js';
 import { closeProcess } from './close.js';
 import { connectorFor } from './terminals/index.js';
 import { selfCommand } from './invoke.js';
+import { cmuxTabName, claudeRenameName, pickLabel } from './names.js';
+import { findTranscript } from './agents/claude.js';
 import { writeParked, removeParked, recordKey, hookParkedFile } from './state.js';
 
 export { writeParked, removeParked, listParked, findParked, findByTty, parkedFile, recordKey } from './state.js';
@@ -66,10 +68,21 @@ export function wakeTypedLine(rec, kind = 'posix', cmd = selfCommand()) {
   const plain = quote(plainTitle(rec));
   const head = `printf '${clear}' ${title} ${title} ${quote(sleepText(rec))}`;
   const restore = `printf '${back}' ${plain} ${plain}`;
+  // cmux ignores OSC titles on a tab the user named, so rename it through cmux itself (it runs inside the tab).
+  const [setTab, backTab] = rec.tabName ? [cmuxRename(`💤 ${cleanTitle(rec.tabName)}`, kind), cmuxRename(cleanTitle(rec.tabName), kind)] : ['', ''];
   if (kind === 'fish') {
-    return `${head}; read -l _snooze; ${restore}; eval (${cmd} wake --emit --now${sess} --shell fish)`;
+    return `${head}; ${setTab}read -l _snooze; ${restore}; ${backTab}eval (${cmd} wake --emit --now${sess} --shell fish)`;
   }
-  return `${head}; read -r _; ${restore}; eval "$(${cmd} wake --emit --now${sess})"`;
+  return `${head}; ${setTab}read -r _; ${restore}; ${backTab}eval "$(${cmd} wake --emit --now${sess})"`;
+}
+export const CMUX_APP_BIN = '/Applications/cmux.app/Contents/Resources/bin/cmux';
+/** Statement + "; " that renames the cmux tab we run in. Quiet, never fails the line, does nothing outside cmux. */
+function cmuxRename(title, kind) {
+  const t = kind === 'fish' ? fishQ(title) : q(title);
+  const app = kind === 'fish' ? fishQ(CMUX_APP_BIN) : q(CMUX_APP_BIN);
+  return kind === 'fish'
+    ? `if test -n "$CMUX_SURFACE_ID"; begin; cmux rename-tab ${t}; or ${app} rename-tab ${t}; end >/dev/null 2>&1; end; `
+    : `if [ -n "$CMUX_SURFACE_ID" ]; then { cmux rename-tab ${t} || ${app} rename-tab ${t}; } >/dev/null 2>&1; fi; `;
 }
 /** Bare when it is plainly safe (session ids are uuids), else quoted. */
 const safeArg = (s, kind) => (/^[\w.-]+$/.test(s) ? s : kind === 'fish' ? fishQ(s) : q(s));
@@ -129,9 +142,14 @@ export function snooze(c, { procs, env = process.env, log, run, timeoutMs }) {
 
   const method = parkMethod(session, pane, procs, env);
   const resume = adapter.resumeCommand(session);
+  const renameName = session.name || (session.agent === 'claude' && session.home
+    ? claudeRenameName(findTranscript(session.home, session.sessionId)) : null);
+  const { label, tabName } = pickLabel({
+    tabName: cmuxTabName(session.tty, env), renameName, fallback: pane?.label || session.sessionId.slice(0, 8),
+  });
   let rec = {
     v: 2, agent: session.agent, sessionId: session.sessionId, cwd: resume.cwd, resume,
-    label: session.name || pane?.label || session.sessionId.slice(0, 8),
+    label, tabName,
     idleDays: Math.round(c.idle ?? 0), pid: session.pid, tty: session.tty,
     pane: pane ? { connector: pane.connector, id: pane.id, label: pane.label ?? null, shellPid: pane.shellPid ?? null } : null,
     method, mark: null, parkedAt: new Date().toISOString(),

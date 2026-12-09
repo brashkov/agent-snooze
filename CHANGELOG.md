@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.2.2
+
+- cmux: a tab you named (e.g. "DD") now reads `💤 DD` while asleep and `DD` again after Enter. cmux ignores OSC titles on renamed tabs, so the wait line runs `cmux rename-tab` itself (inside the tab, quiet, never fails the line; only when `CMUX_SURFACE_ID` is set). The name is read from cmux's saved session file by tty.
+- Label order: terminal tab name, then Claude's `/rename` name (from the transcript), then the old label.
+- New `test/live-cmux-title.sh`: runs inside a cmux tab, no real claude needed.
+
 ## 0.2.1
 
 - Fix: terminals that name the tab after the running command (cmux, Ghostty, zsh/bash preexec titles) showed the whole typed wait line. The line now sets the tab title (OSC 0 and 2) to `💤 <label> (<agent>)` right after the screen clear, and puts the plain label back after Enter (the agent sets its own after that). Control characters are stripped from the title. Applies to zsh, bash, fish, the shell hook and repark.

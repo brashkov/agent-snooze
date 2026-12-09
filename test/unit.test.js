@@ -949,3 +949,71 @@ test('parseArgs: new commands', () => {
   assert.equal(w.session, `claude-${ID1}`);
   assert.equal(parseArgs(['wake', '--dismiss', '--session', 'x']).dismiss, true);
 });
+
+// ---------- tab names: cmux custom title, Claude /rename, cmux rename in the wait line ----------
+import { cmuxTabName, claudeRenameName, pickLabel } from '../src/names.js';
+
+test('cmuxTabName: finds the custom title by tty, ignores untitled tabs', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'snz-'));
+  const f = path.join(dir, 'session.json');
+  fs.writeFileSync(f, JSON.stringify({ windows: [{ tabManager: { workspaces: [{ panels: [
+    { ttyName: 'ttys033', customTitle: 'DD', title: 'DD' },
+    { ttyName: 'ttys034', customTitle: null, title: 'auto' },
+    { ttyName: 'ttys035', customTitle: '  ', title: 'x' },
+  ] }] } }] }));
+  const env = { AGENT_SNOOZE_CMUX_SESSION_FILE: f };
+  assert.equal(cmuxTabName('/dev/ttys033', env), 'DD');
+  assert.equal(cmuxTabName('ttys034', env), null);
+  assert.equal(cmuxTabName('ttys035', env), null);
+  assert.equal(cmuxTabName('ttys099', env), null);
+  assert.equal(cmuxTabName(null, env), null);
+  assert.equal(cmuxTabName('ttys033', { AGENT_SNOOZE_CMUX_SESSION_FILE: path.join(dir, 'nope') }), null);
+  fs.rmSync(dir, { recursive: true });
+});
+
+test('claudeRenameName: last custom-title wins; missing file is null', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'snz-'));
+  const f = path.join(dir, 't.jsonl');
+  fs.writeFileSync(f, ['{"type":"user"}', '{"type":"custom-title","customTitle":"old","sessionId":"s"}', '{"type":"agent-name","agentName":"old"}',
+    '{"type":"custom-title","customTitle":"arctic-dev","sessionId":"s"}', '{"type":"user","message":"mentions custom-title"}'].join('\n'));
+  assert.equal(claudeRenameName(f), 'arctic-dev');
+  assert.equal(claudeRenameName(path.join(dir, 'nope')), null);
+  assert.equal(claudeRenameName(null), null);
+  fs.rmSync(dir, { recursive: true });
+});
+
+test('pickLabel: tab name > /rename > fallback', () => {
+  assert.deepEqual(pickLabel({ tabName: 'DD', renameName: 'r', fallback: 'f' }), { label: 'DD', tabName: 'DD' });
+  assert.deepEqual(pickLabel({ tabName: null, renameName: 'r', fallback: 'f' }), { label: 'r', tabName: null });
+  assert.deepEqual(pickLabel({ fallback: 'f' }), { label: 'f', tabName: null });
+});
+
+test('wake line with a cmux tab name: cmux rename-tab before and after Enter, only inside cmux; real zsh/bash with a fake cmux', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'snz-'));
+  const fake = path.join(dir, 'fake.sh');
+  fs.writeFileSync(fake, '#!/bin/sh\necho "echo RESUMED"\n', { mode: 0o755 });
+  const bin = path.join(dir, 'bin'); fs.mkdirSync(bin);
+  const log = path.join(dir, 'cmux.log');
+  fs.writeFileSync(path.join(bin, 'cmux'), `#!/bin/sh\nfor a in "$@"; do printf '%s\\n' "$a"; done >> '${log}'\necho ---- >> '${log}'\n`, { mode: 0o755 });
+  const rec = { label: 'DD', tabName: "D'D", agent: 'claude', idleDays: 4 };
+  for (const sh of ['zsh', 'bash']) {
+    fs.rmSync(log, { force: true });
+    const line = wakeTypedLine(rec, 'posix', shq(fake));
+    const env = { ...process.env, PATH: `${bin}:${process.env.PATH}`, CMUX_SURFACE_ID: 'S1' };
+    const r = spawnSync(sh, ['-c', line], { input: '\n', encoding: 'utf8', env });
+    assert.equal(r.status, 0, r.stderr);
+    assert.match(r.stdout, /RESUMED/);
+    assert.equal(fs.readFileSync(log, 'utf8'), "rename-tab\n💤 D'D\n----\nrename-tab\nD'D\n----\n", `${sh}: set then restore`);
+    // outside cmux: no cmux call at all
+    fs.rmSync(log, { force: true });
+    const { CMUX_SURFACE_ID: _x, ...clean } = env;
+    const r2 = spawnSync(sh, ['-c', line], { input: '\n', encoding: 'utf8', env: clean });
+    assert.equal(r2.status, 0); assert.ok(!fs.existsSync(log), `${sh}: no cmux call outside cmux`);
+    // cmux missing from PATH and from the app path: line still succeeds and stays quiet
+    const r3 = spawnSync(sh, ['-c', line], { input: '\n', encoding: 'utf8', env: { ...process.env, PATH: '/usr/bin:/bin', CMUX_SURFACE_ID: 'S1' } });
+    assert.equal(r3.status, 0, r3.stderr); assert.ok(!/not found|No such/i.test(r3.stderr + r3.stdout.replace(/RESUMED/, '')));
+  }
+  assert.ok(!wakeTypedLine(recFor('x'), 'posix', 'C').includes('rename-tab'), 'no tab name, no cmux call');
+  assert.match(wakeTypedLine(rec, 'fish', 'C'), /if test -n "\$CMUX_SURFACE_ID"; begin; cmux rename-tab '💤 D\\'D'; or /);
+  fs.rmSync(dir, { recursive: true });
+});
