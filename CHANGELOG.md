@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.4.1
+
+- cmux: back to the plain 💤 snooze by default (verified live in 0.3.3). cmux's native `agent hibernate` refused real Claude sessions (`process_scope_unsafe`), so it is now opt-in with `AGENT_SNOOZE_CMUX_HIBERNATE=1`.
+
 ## 0.4.0
 
 - cmux: agent-snooze now hands idle cmux tabs to cmux's built-in Agent Hibernation (`cmux agent hibernate <tab id> --json`) instead of closing the agent itself. cmux stops the agent, shows its placeholder with a Resume button, and resumes the same session when you open the tab. agent-snooze keeps the idle-days rule, `--only`, the dry run (`WOULD-HIBERNATE (cmux native)`), the log (`HIBERNATED (cmux native)`) and the parked list (`via cmux-hibernate`).

@@ -221,10 +221,12 @@ export function resetHibernateSupport() { supportCache.delete(defaultRun); }
 
 /**
  * Does this cmux CLI have per-tab hibernation? Read from offline `--help` text (works outside cmux).
- * Returns { hibernate: [...argv prefix], wake: [...argv prefix] } or null (old cmux, or AGENT_SNOOZE_CMUX_NO_HIBERNATE=1).
+ * Returns { hibernate: [...argv prefix], wake: [...argv prefix] } or null.
+ * 0.4.1: OFF by default (cmux refused real sessions as process_scope_unsafe); the plain snooze path is used.
+ * Opt in with AGENT_SNOOZE_CMUX_HIBERNATE=1.
  */
 export function hibernateSupport({ run = defaultRun, env = process.env } = {}) {
-  if (env.AGENT_SNOOZE_CMUX_NO_HIBERNATE === '1') return null;
+  if (env.AGENT_SNOOZE_CMUX_HIBERNATE !== '1' || env.AGENT_SNOOZE_CMUX_NO_HIBERNATE === '1') return null;
   const b = bin(env);
   if (!b) return null;
   let m = supportCache.get(run);

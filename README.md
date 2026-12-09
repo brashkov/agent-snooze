@@ -136,7 +136,7 @@ Each entry of `parked --json` has `agent`, `sessionId`, `cwd`, `label`, `connect
 | Terminal.app | Full | macOS asks once for Automation permission |
 | Kitty | Full | Needs remote control, see below |
 | WezTerm | Full | Uses the running GUI's socket |
-| cmux | Full | Uses cmux's built-in Agent Hibernation per tab (needs cmux with `agent hibernate`). Run from a cmux tab. Older cmux: the classic 💤 park, see below |
+| cmux | Full | Run from a cmux tab. Tab shows `💤 <name>`, Enter resumes. After a cmux restart, sleeping tabs come back empty: run `agent-snooze wake` and pick from the list. (cmux's native hibernate is opt-in: `AGENT_SNOOZE_CMUX_HIBERNATE=1`) |
 | Anything else | Fallback | 💤 message in the tab, then run `agent-snooze wake` |
 
 "Full" means the 💤 prompt appears in the tab by itself and Enter resumes.

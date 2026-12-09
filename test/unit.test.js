@@ -1528,7 +1528,7 @@ function hibWorld({ hib = NEW_CMUX_HELP, onHib } = {}) {
     return r;
   } });
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'snz-hib-'));
-  const env = { AGENT_SNOOZE_HOME: home, AGENT_SNOOZE_CMUX: '/fake/cmux', AGENT_SNOOZE_CMUX_SESSION_FILE: path.join(home, 'none'), CMUX_SURFACE_ID: 'EEEEEEEE-0000-4000-8000-000000000009', PATH: '' };
+  const env = { AGENT_SNOOZE_HOME: home, AGENT_SNOOZE_CMUX: '/fake/cmux', AGENT_SNOOZE_CMUX_HIBERNATE: '1', AGENT_SNOOZE_CMUX_SESSION_FILE: path.join(home, 'none'), CMUX_SURFACE_ID: 'EEEEEEEE-0000-4000-8000-000000000009', PATH: '' };
   const pane = { connector: 'cmux', id: SA, tty: '/dev/ttys050', shellPid: 900, label: 'SNZ-HIB', tabName: 'SNZ-HIB' };
   const c = { session: { agent: 'claude', pid: 73305, sessionId: '9f09bdf4-e583-40b8-a6be-0e7bda11233b', tty: '/dev/ttys050', cwd: '/t' }, pane,
     adapter: { resumeCommand: (s) => ({ argv: ['claude', '--resume', s.sessionId], cwd: '/t' }), recheck: () => null }, idle: 4.2, memMb: 300 };
@@ -1540,12 +1540,13 @@ function hibWorld({ hib = NEW_CMUX_HELP, onHib } = {}) {
 const hibOk = () => ({ ok: true, stdout: JSON.stringify({ surface_id: SA, hibernated: true }) + '\n', stderr: '' });
 
 test('cmux hibernate support: read from offline --help; old cmux (0.64.13) has none; opt-out env', () => {
-  assert.deepEqual(hibernateSupport({ run: cmuxWorld([], { hib: NEW_CMUX_HELP }).run, env: { AGENT_SNOOZE_CMUX: '/c' } }), { hibernate: ['agent', 'hibernate'], wake: ['agent', 'wake'] });
-  assert.equal(hibernateSupport({ run: cmuxWorld([]).run, env: { AGENT_SNOOZE_CMUX: '/c' } }), null, 'old cmux');
+  assert.deepEqual(hibernateSupport({ run: cmuxWorld([], { hib: NEW_CMUX_HELP }).run, env: { AGENT_SNOOZE_CMUX: '/c', AGENT_SNOOZE_CMUX_HIBERNATE: '1' } }), { hibernate: ['agent', 'hibernate'], wake: ['agent', 'wake'] });
+  assert.equal(hibernateSupport({ run: cmuxWorld([]).run, env: { AGENT_SNOOZE_CMUX: '/c', AGENT_SNOOZE_CMUX_HIBERNATE: '1' } }), null, 'old cmux');
+  assert.equal(hibernateSupport({ run: cmuxWorld([], { hib: NEW_CMUX_HELP }).run, env: { AGENT_SNOOZE_CMUX: '/c' } }), null, 'off by default since 0.4.1');
   // only the agent-hibernation form knows hibernate|wake
   const only = cmuxWorld([], { hib: { agent: "Unknown command 'agent'.", hib: NEW_CMUX_HELP.hib } });
-  assert.deepEqual(hibernateSupport({ run: only.run, env: { AGENT_SNOOZE_CMUX: '/c' } }).hibernate, ['agent-hibernation', 'hibernate']);
-  assert.equal(hibernateSupport({ run: cmuxWorld([], { hib: NEW_CMUX_HELP }).run, env: { AGENT_SNOOZE_CMUX: '/c', AGENT_SNOOZE_CMUX_NO_HIBERNATE: '1' } }), null);
+  assert.deepEqual(hibernateSupport({ run: only.run, env: { AGENT_SNOOZE_CMUX: '/c', AGENT_SNOOZE_CMUX_HIBERNATE: '1' } }).hibernate, ['agent-hibernation', 'hibernate']);
+  assert.equal(hibernateSupport({ run: cmuxWorld([], { hib: NEW_CMUX_HELP }).run, env: { AGENT_SNOOZE_CMUX: '/c', AGENT_SNOOZE_CMUX_HIBERNATE: '1', AGENT_SNOOZE_CMUX_NO_HIBERNATE: '1' } }), null);
 });
 
 test('parseHibernateResult: success JSON / plain OK; every refusal code is reported, never success', () => {
