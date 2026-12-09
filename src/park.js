@@ -13,6 +13,7 @@ import { connectorFor } from './terminals/index.js';
 import { selfCommand } from './invoke.js';
 import { claudeRenameName, pickLabel } from './names.js';
 import { findTranscript } from './agents/claude.js';
+import { surfaceOfPid } from './terminals/cmux.js';
 import { writeParked, removeParked, recordKey, hookParkedFile } from './state.js';
 
 export { writeParked, removeParked, listParked, findParked, findByTty, parkedFile, recordKey } from './state.js';
@@ -243,9 +244,12 @@ export function snooze(c, {
     // tab name only from the live-verified pane (never cmux's saved file by tty: stale after a cmux relaunch)
     tabName: pane?.connector === 'cmux' ? pane.tabName || null : null, renameName, fallback: pane?.label || session.sessionId.slice(0, 8),
   });
+  // The cmux tab the session runs in (its own env), so a later plain `wake` can tell a reused tty apart.
+  let surface = pane?.connector === 'cmux' ? pane.id : null;
+  if (!surface) { try { surface = surfaceOfPid(session.pid, { run, env }); } catch { surface = null; } }
   let rec = {
     v: 2, agent: session.agent, sessionId: session.sessionId, cwd: resume.cwd, resume,
-    label, tabName,
+    label, tabName, surface: surface || null,
     idleDays: Math.round(c.idle ?? 0), pid: session.pid, tty: session.tty,
     pane: pane ? { connector: pane.connector, id: pane.id, label: pane.label ?? null, shellPid: pane.shellPid ?? null } : null,
     method, mark: null, parkedAt: new Date().toISOString(),

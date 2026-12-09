@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.3.4
+
+- Safer `agent-snooze wake` without `--session`. It used to pick the record by the current tty, but cmux gives tabs new ids after a restart and ttys get reused, so it could wake the wrong session. Now the tty counts only when the record was parked after the last boot (macOS: `sysctl kern.boottime`) in this same terminal: in cmux the tab's `CMUX_SURFACE_ID` must match the one the session ran in (now stored in the record), in tmux `TMUX_PANE` must match.
+- Otherwise `wake` shows a numbered pick-list of sleeping sessions (agent, name, folder, idle days, id); type the number, or `q`. Not interactive: it prints the list and exits 1.
+- README: after a cmux restart, run `agent-snooze wake` for the pick-list.
+
 ## 0.3.3
 
 - cmux is on by default again. 0.3.2's tab matching (cmux tab id from each process's environment, verified before any action) passed the live test with a real Claude: right tab, no relaunch, `💤 <name>` tab title, Enter resumes the same session. Opt out with `AGENT_SNOOZE_DISABLE_CMUX=1`.

@@ -1,11 +1,12 @@
 // `agent-snooze wake`: find this terminal's parked session and resume it.
 import fs from 'node:fs';
+import os from 'node:os';
 import readline from 'node:readline';
 import { spawnSync, execFileSync } from 'node:child_process';
 import { readProcs } from './proc.js';
 import { normTty } from './tty.js';
 import { q, fishQ, wakeTypedLine, unmarkPane } from './park.js';
-import { removeParked, findParked, findByTty } from './state.js';
+import { removeParked, findParked, findByTty, listParked } from './state.js';
 import { run } from './proc.js';
 
 /** This process's controlling terminal. */
@@ -27,6 +28,39 @@ function ask(prompt, output) {
   });
 }
 
+const DAY = 86_400_000;
+const clean = (v) => String(v ?? '').replace(/[\u0000-\u001f\u007f-\u009f]/g, ' ').trim();
+/** Idle days now: idle when parked + days asleep since. */
+export const idleNow = (rec, now = Date.now()) => Math.round((rec.idleDays || 0) + Math.max(0, now - (Date.parse(rec.parkedAt || 0) || now)) / DAY);
+const tildify = (p, home = os.homedir()) => (p && home && (p === home || p.startsWith(home + '/')) ? '~' + p.slice(home.length) : p);
+
+/** The numbered pick-list text (one line per record). */
+export function pickList(records, { now = Date.now(), home = os.homedir() } = {}) {
+  return records.map((r, i) => `  ${i + 1}) ${clean(r.agent)}  "${clean(r.label)}"  ${clean(tildify(r.cwd, home))}  idle ${idleNow(r, now)}d  (${r.sessionId.slice(0, 8)})`).join('\n');
+}
+
+/**
+ * No trusted record for this terminal: show every parked session and let the person choose.
+ * Not interactive (no tty on stdin): print the list, return null (the caller exits non-zero).
+ * Returns the chosen record or null (q, empty, Ctrl-C, bad input).
+ */
+export async function pickRecord(records, { input = process.stdin, output = process.stdout, interactive = !!input.isTTY, why = null, now } = {}) {
+  const w = (m) => output.write(m + '\n');
+  w(`${why ? `${why}. ` : ''}Sleeping sessions:`);
+  w(pickList(records, { now }));
+  if (!interactive) { w('Not interactive: resume one with  agent-snooze wake --session <id>'); return null; }
+  const answer = await new Promise((resolve) => {
+    const rl = readline.createInterface({ input, output });
+    let done = false;
+    const finish = (v) => { if (!done) { done = true; rl.close(); resolve(v); } };
+    rl.on('SIGINT', () => finish(null));
+    rl.on('close', () => finish(null));
+    rl.question(`Pick a number to resume (q to quit): `, (a) => finish(a));
+  });
+  const n = Number(String(answer ?? '').trim());
+  return Number.isInteger(n) && n >= 1 && n <= records.length ? records[n - 1] : null;
+}
+
 /** Shell line that resumes a parked record (cwd + argv, single-quoted). */
 export const resumeLine = (rec, shell = 'posix') => {
   const qq = shell === 'fish' ? fishQ : q;
@@ -37,12 +71,21 @@ export const resumeLine = (rec, shell = 'posix') => {
  * emit=true: talk to the user on stderr and print only the resume line on stdout, for `eval "$(... wake --emit)"`.
  * The agent then runs as the shell's own child, with no Node process left in between.
  */
-export async function wake({ tty = null, session = null, dismiss = false, now = false, emit = false, lazy = false, shell = 'posix', env = process.env, log }) {
+export async function wake({ tty = null, session = null, dismiss = false, now = false, emit = false, lazy = false, shell = 'posix', env = process.env, log, pick = pickRecord, boot }) {
   const say = (m) => (emit ? process.stderr : process.stdout).write(m + '\n');
-  // --session (typed by 0.2+ and by repark) names the record; else this terminal's tty (0.1 tabs, manual use).
+  // --session (typed by 0.2+ and by repark) names the record. Without it, this terminal's tty counts only when the
+  // record was parked after the last boot in this same terminal (cmux reuses ttys and renumbers tabs on restart).
+  // Otherwise: a numbered pick-list.
   const dev = session ? null : normTty(tty) || currentTty();
-  const rec = session ? findParked(session, env) : findByTty(dev, env);
-  if (!rec) { say(session ? `Session ${session} is not snoozed (already resumed?).` : `Nothing is snoozed on this terminal${dev ? ` (${dev})` : ''}.`); return 1; }
+  let rec = session ? findParked(session, env) : findByTty(dev, env, boot);
+  if (!rec && session) { say(`Session ${session} is not snoozed (already resumed?).`); return 1; }
+  if (!rec) {
+    const all = listParked(env);
+    if (!all.length) { say('Nothing is snoozed.'); return 1; }
+    rec = await pick(all, { output: emit ? process.stderr : process.stdout, why: `Nothing snoozed in this terminal${dev ? ` (${dev})` : ''} that it can prove` });
+    if (!rec) return 1;
+    now = true; // the person just chose it
+  }
   const where = dev || rec.tty || 'its tab';
   const done = () => { removeParked(rec, env); unmarkPane(rec, { run, env }); };
   // --dismiss: forget it (the hook's Ctrl-C path). The session can still be resumed by hand.

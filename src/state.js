@@ -9,10 +9,12 @@
 //     pane: { connector, id, label, shellPid } | null,
 //     method,                                // hook | <connector> | tty: how the 💤 prompt was shown
 //     mark: {...} | null,                    // tab-title mark to undo on wake (connector-specific)
+//     surface?,                              // cmux: CMUX_SURFACE_ID of the tab the session ran in (0.3.4)
 //     parkedAt, reparkedAt? }                // ISO times
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { execFileSync } from 'node:child_process';
 import { parkedDir, hooksDir } from './config.js';
 import { normTty, ttyKey } from './tty.js';
 
@@ -21,8 +23,45 @@ export const parkedFile = (key, env) => path.join(parkedDir(env), `${key}.json`)
 /** Marker a v2 hooked shell tests with builtins only: "<shell pid> <record key>". */
 export const hookParkedFile = (tty, env) => { const k = ttyKey(tty); return k ? path.join(hooksDir(env), `${k}.parked`) : null; };
 
-/** When this machine booted (ms). A tty in a record parked before this is stale. */
-export function bootTimeMs() { return Date.now() - os.uptime() * 1000; }
+/** `sysctl kern.boottime` output -> ms, or null. "{ sec = 1765263000, usec = 123456 } Tue Dec  9 ..." */
+export function parseBoottime(text) {
+  const m = /sec\s*=\s*(\d+)\s*,\s*usec\s*=\s*(\d+)/.exec(String(text || ''));
+  return m ? Number(m[1]) * 1000 + Math.floor(Number(m[2]) / 1000) : null;
+}
+let bootCache = null;
+/** When this machine booted (ms): macOS `sysctl kern.boottime`, else now - os.uptime(). A tty in a record parked before this is stale. */
+export function bootTimeMs() {
+  if (bootCache != null) return bootCache;
+  if (process.platform === 'darwin') {
+    try { bootCache = parseBoottime(execFileSync('/usr/sbin/sysctl', ['-n', 'kern.boottime'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 2000 })); } catch { /* fall back */ }
+  }
+  if (bootCache == null) bootCache = Date.now() - os.uptime() * 1000;
+  return bootCache;
+}
+
+/** The cmux tab a record was parked in, or null (not cmux / unknown). */
+export const recordSurface = (rec) => (rec?.surface || (rec?.pane?.connector === 'cmux' ? rec.pane.id : null) || null)?.toUpperCase?.() ?? null;
+
+/**
+ * May a plain `wake` (no --session) trust this record's tty for the current terminal?
+ * Only when the tty was written after the last boot AND the record was parked in this same terminal:
+ * inside cmux (CMUX_SURFACE_ID set) or for a record parked in cmux, the surface ids must be equal (cmux reuses ttys
+ * and gives tabs new ids after it restarts); for tmux records, TMUX_PANE must equal the parked pane.
+ * Returns { ok, why }.
+ */
+export function ttyTrusted(rec, { tty, env = process.env, boot = bootTimeMs() } = {}) {
+  const dev = normTty(tty);
+  if (!rec || !dev || rec.tty !== dev) return { ok: false, why: 'different terminal (tty)' };
+  if (shownAtMs(rec) < boot) return { ok: false, why: 'parked before the last restart' };
+  const cur = env.CMUX_SURFACE_ID ? String(env.CMUX_SURFACE_ID).toUpperCase() : null;
+  const was = recordSurface(rec);
+  if (cur || was) {
+    if (!cur || !was) return { ok: false, why: cur ? 'parked outside this cmux tab' : 'parked in a cmux tab' };
+    if (cur !== was) return { ok: false, why: 'parked in another cmux tab (or before cmux restarted)' };
+  }
+  if (rec.pane?.connector === 'tmux' && env.TMUX_PANE && env.TMUX_PANE !== rec.pane.id) return { ok: false, why: 'parked in another tmux pane' };
+  return { ok: true, why: 'same terminal since the last boot' };
+}
 /** Last time the record's tty/pane was (re)written. */
 export const shownAtMs = (rec) => Math.max(Date.parse(rec.parkedAt || 0) || 0, Date.parse(rec.reparkedAt || 0) || 0);
 
@@ -103,11 +142,14 @@ export function findParked(id, env) {
     || null;
 }
 
-/** The record shown on this tty during this boot (newest), or null. Ttys from before a reboot never match. */
+/**
+ * The record shown on this tty during this boot (newest) and parked in this same terminal (see ttyTrusted), or null.
+ * Ttys from before a reboot or a cmux restart never match.
+ */
 export function findByTty(tty, env, boot = bootTimeMs()) {
   const dev = normTty(tty);
   if (!dev) return null;
-  return listParked(env).filter((r) => r.tty === dev && shownAtMs(r) >= boot).pop() || null;
+  return listParked(env).filter((r) => ttyTrusted(r, { tty: dev, env: env || process.env, boot }).ok).pop() || null;
 }
 
 /** Drop records whose session runs again (resumed by hand, in another tab, ...). Returns the removed ones. */

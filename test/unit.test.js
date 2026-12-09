@@ -1396,3 +1396,106 @@ test('cmux repark end to end (live surfaces from process env): types into the re
   assert.equal(sent.length, 0, 'never types into a tab running claude');
   fs.rmSync(home, { recursive: true });
 });
+
+// ---------- 0.3.4: plain `wake` trusts a tty only after the last boot and in the same terminal; else pick-list ----------
+import { ttyTrusted, parseBoottime, recordSurface } from '../src/state.js';
+import { pickRecord, pickList, idleNow } from '../src/wake.js';
+
+const SURF_A = 'AAAAAAAA-1111-2222-3333-444444444444';
+const SURF_B = 'BBBBBBBB-1111-2222-3333-444444444444';
+
+test('parseBoottime: sysctl kern.boottime -> ms; garbage -> null', () => {
+  assert.equal(parseBoottime('{ sec = 1765263000, usec = 500000 } Tue Dec  9 07:50:00 2026'), 1765263000500);
+  assert.equal(parseBoottime(''), null);
+  assert.equal(parseBoottime('nope'), null);
+});
+
+test('ttyTrusted: same tty + parked after boot + same terminal; cmux restart (new surface id, reused tty) is refused', () => {
+  const parked = Date.parse('2026-11-20T11:46:35.445Z');
+  const before = parked - 60_000, after = parked + 60_000;
+  const plain = upgradeRecord(V1('ttys050', ID1, { pane: null }));
+  assert.equal(ttyTrusted(plain, { tty: '/dev/ttys050', env: {}, boot: before }).ok, true);
+  assert.equal(ttyTrusted(plain, { tty: '/dev/ttys051', env: {}, boot: before }).ok, false);
+  assert.match(ttyTrusted(plain, { tty: '/dev/ttys050', env: {}, boot: after }).why, /before the last restart/);
+  // parked outside cmux, woken inside a cmux tab on the same (reused) tty: refused
+  assert.equal(ttyTrusted(plain, { tty: 'ttys050', env: { CMUX_SURFACE_ID: SURF_A }, boot: before }).ok, false);
+  // cmux record: same surface ok (case-insensitive), another surface (cmux restarted) refused, outside cmux refused
+  const cm = upgradeRecord(V1('ttys050', ID1, { pane: { connector: 'cmux', id: SURF_A }, surface: SURF_A }));
+  assert.equal(recordSurface(cm), SURF_A);
+  assert.equal(ttyTrusted(cm, { tty: 'ttys050', env: { CMUX_SURFACE_ID: SURF_A.toLowerCase() }, boot: before }).ok, true);
+  assert.match(ttyTrusted(cm, { tty: 'ttys050', env: { CMUX_SURFACE_ID: SURF_B }, boot: before }).why, /another cmux tab/);
+  assert.equal(ttyTrusted(cm, { tty: 'ttys050', env: {}, boot: before }).ok, false);
+  // cmux record without a pane (tab not verified) still carries its surface from the session's env
+  const tty0 = upgradeRecord(V1('ttys050', ID1, { pane: null, surface: SURF_A }));
+  assert.equal(ttyTrusted(tty0, { tty: 'ttys050', env: { CMUX_SURFACE_ID: SURF_B }, boot: before }).ok, false);
+  // tmux: another pane refused
+  const tm = upgradeRecord(V1('ttys050', ID1, { pane: { connector: 'tmux', id: '%3' } }));
+  assert.equal(ttyTrusted(tm, { tty: 'ttys050', env: { TMUX_PANE: '%3' }, boot: before }).ok, true);
+  assert.equal(ttyTrusted(tm, { tty: 'ttys050', env: { TMUX_PANE: '%4' }, boot: before }).ok, false);
+});
+
+test('pickList / pickRecord: numbered list (agent, name, folder, idle days); not interactive -> list printed, null', async () => {
+  const now = Date.parse('2026-11-25T11:46:35.445Z'); // 5 days after parkedAt
+  const recs = [upgradeRecord(V1('ttys003', ID1, { label: 'alpha', cwd: '/home/u/proj' })), upgradeRecord(V1('ttys004', ID2, { label: 'be\u001bta' }))];
+  assert.equal(idleNow(recs[0], now), 10); // 5 idle when parked + 5 asleep
+  const text = pickList(recs, { now, home: '/home/u' });
+  assert.match(text, /^ {2}1\) claude {2}"alpha" {2}~\/proj {2}idle 10d {2}\(11111111\)$/m);
+  assert.match(text, /^ {2}2\) claude {2}"be ta"/m); // control chars stripped
+  let out = '';
+  const output = { write: (s) => { out += s; return true; } };
+  const got = await pickRecord(recs, { output, interactive: false, now });
+  assert.equal(got, null);
+  assert.match(out, /Sleeping sessions:/);
+  assert.match(out, /1\) claude/);
+  assert.match(out, /wake --session/);
+});
+
+test('wake without --session: untrusted tty -> pick-list, non-interactive exits 1 and keeps every record; a pick resumes it', async () => {
+  const { wake } = await import('../src/wake.js');
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'snz-pk-'));
+  const cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'snz-cwd-'));
+  // parked in cmux surface A on ttys050; now we are in surface B on the same (reused) tty, as after a cmux restart
+  const env = { AGENT_SNOOZE_HOME: home, CMUX_SURFACE_ID: SURF_B };
+  writeParked(V1('ttys050', ID1, { cwd, resume: { argv: ['claude', '--resume', ID1], cwd }, pane: { connector: 'cmux', id: SURF_A }, surface: SURF_A }), env);
+  writeParked(V1('ttys060', ID2, { pane: null }), env);
+  const boot = Date.parse('2026-11-20T00:00:00Z');
+  const out = [];
+  const orig = process.stdout.write.bind(process.stdout), origErr = process.stderr.write.bind(process.stderr);
+  process.stdout.write = (c) => { out.push(String(c)); return true; };
+  process.stderr.write = (c) => { out.push(String(c)); return true; };
+  let code, code2, code3, seen;
+  try {
+    code = await wake({ tty: '/dev/ttys050', emit: true, now: true, env, boot, log: () => {},
+      pick: (recs, o) => pickRecord(recs, { ...o, interactive: false }) });
+    assert.equal(listParked(env).length, 2); // nothing woken, nothing removed
+    code2 = await wake({ tty: '/dev/ttys050', emit: true, env, boot, log: () => {},
+      pick: async (recs) => { seen = recs.map((r) => r.sessionId); return recs.find((r) => r.sessionId === ID1); } });
+    // the right surface + tty + after boot: trusted without a list
+    writeParked(V1('ttys060', ID2, { pane: null, surface: SURF_B, cwd, resume: { argv: ['claude', '--resume', ID2], cwd } }), env);
+    code3 = await wake({ tty: '/dev/ttys060', emit: true, now: true, env, boot, log: () => {}, pick: () => { throw new Error('no list expected'); } });
+  } finally { process.stdout.write = orig; process.stderr.write = origErr; }
+  const all = out.join('');
+  assert.equal(code, 1);
+  assert.match(all, /Sleeping sessions:/);
+  assert.equal(code2, 0);
+  assert.deepEqual(seen, [ID1, ID2]);
+  assert.ok(all.includes(`'claude' '--resume' '${ID1}'`));
+  assert.equal(code3, 0);
+  assert.ok(all.includes(`'claude' '--resume' '${ID2}'`));
+  assert.equal(listParked(env).length, 0);
+  fs.rmSync(home, { recursive: true }); fs.rmSync(cwd, { recursive: true });
+});
+
+test('wake without --session and nothing parked: says so, exit 1, no list', async () => {
+  const { wake } = await import('../src/wake.js');
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'snz-pk-'));
+  const out = [];
+  const orig = process.stdout.write.bind(process.stdout);
+  process.stdout.write = (c) => { out.push(String(c)); return true; };
+  let code;
+  try { code = await wake({ tty: '/dev/ttys050', env: { AGENT_SNOOZE_HOME: home }, log: () => {}, pick: () => { throw new Error('no list'); } }); }
+  finally { process.stdout.write = orig; }
+  assert.equal(code, 1);
+  assert.match(out.join(''), /Nothing is snoozed/);
+  fs.rmSync(home, { recursive: true });
+});

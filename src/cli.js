@@ -18,6 +18,7 @@ Usage:
   agent-snooze [--days N] [--only <pid|pane|session>]   dry run: show what would be snoozed
   agent-snooze --apply [--days N] [--only ...]           snooze idle sessions
   agent-snooze wake [--now] [--emit]                     resume the session parked on this terminal
+                                                         (unproven terminal, e.g. after a cmux restart: pick-list)
                                                          (--emit: print the resume command for eval;
                                                          --shell fish: quote for fish; --lazy: print the shell-only wait line)
                                                          (--session ID: that parked session, not this tty)
