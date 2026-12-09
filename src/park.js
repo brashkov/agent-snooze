@@ -44,18 +44,32 @@ export function sleepText(rec) {
   return `💤 ${clean(rec.label)} (${clean(rec.agent)}) is asleep (idle ${clean(rec.idleDays)}d). Press Enter to resume.`;
 }
 
+const cleanTitle = (v) => String(v ?? '').replace(/[\u0000-\u001f\u007f-\u009f]/g, ' ').replace(/\s+/g, ' ').trim();
+/** Tab title while asleep, and the plain one after waking. Control characters stripped (they would end the OSC early). */
+export const sleepTitle = (rec) => `💤 ${cleanTitle(rec.label)} (${cleanTitle(rec.agent)})`;
+export const plainTitle = (rec) => cleanTitle(rec.label);
+
 /**
  * The line typed into a sleeping tab (or run by the shell hook). The shell does the waiting with builtins only
  * (printf + read), so no Node process sits in RAM; Node starts after Enter to hand back the resume command.
  * The text is computed now and embedded, quoted for the target shell.
  */
 export function wakeTypedLine(rec, kind = 'posix', cmd = selfCommand()) {
-  const clear = '\\033[H\\033[2J\\033[3J%s\\n';
+  // One printf: clear the screen (hides the typed command), set the tab title (OSC 0 sets icon + window title,
+  // OSC 2 the window title; it runs after the shell's preexec title, so it wins over the command-name title),
+  // then show the message. After Enter, the title goes back to the plain label (the agent sets its own after that).
+  const clear = '\\033[H\\033[2J\\033[3J\\033]0;%s\\007\\033]2;%s\\007%s\\n';
+  const back = '\\033]0;%s\\007\\033]2;%s\\007';
   const sess = rec.agent && rec.sessionId ? ` --session ${safeArg(recordKey(rec), kind)}` : '';
+  const quote = kind === 'fish' ? fishQ : q;
+  const title = quote(sleepTitle(rec));
+  const plain = quote(plainTitle(rec));
+  const head = `printf '${clear}' ${title} ${title} ${quote(sleepText(rec))}`;
+  const restore = `printf '${back}' ${plain} ${plain}`;
   if (kind === 'fish') {
-    return `printf '${clear}' ${fishQ(sleepText(rec))}; read -l _snooze; eval (${cmd} wake --emit --now${sess} --shell fish)`;
+    return `${head}; read -l _snooze; ${restore}; eval (${cmd} wake --emit --now${sess} --shell fish)`;
   }
-  return `printf '${clear}' ${q(sleepText(rec))}; read -r _; eval "$(${cmd} wake --emit --now${sess})"`;
+  return `${head}; read -r _; ${restore}; eval "$(${cmd} wake --emit --now${sess})"`;
 }
 /** Bare when it is plainly safe (session ids are uuids), else quoted. */
 const safeArg = (s, kind) => (/^[\w.-]+$/.test(s) ? s : kind === 'fish' ? fishQ(s) : q(s));

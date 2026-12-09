@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.2.1
+
+- Fix: terminals that name the tab after the running command (cmux, Ghostty, zsh/bash preexec titles) showed the whole typed wait line. The line now sets the tab title (OSC 0 and 2) to `💤 <label> (<agent>)` right after the screen clear, and puts the plain label back after Enter (the agent sets its own after that). Control characters are stripped from the title. Applies to zsh, bash, fish, the shell hook and repark.
+
 ## 0.2.0 (unreleased)
 
 - Parked records are keyed by session: `~/.agent-snooze/parked/<agent>-<sessionId>.json`. 0.1 tty-keyed records migrate on read. A tty is only trusted for records from the current boot.

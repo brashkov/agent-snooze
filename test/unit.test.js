@@ -442,20 +442,20 @@ test('codex: registered; --only matches the native binary pid too; evaluate skip
 
 // ---------- shell-only wake prompt (no Node while waiting) ----------
 import { spawnSync } from 'node:child_process';
-import { wakeTypedLine, sleepText, fishQ, shellKind, q as shq } from '../src/park.js';
+import { wakeTypedLine, sleepText, sleepTitle, plainTitle, fishQ, shellKind, q as shq } from '../src/park.js';
 
 const ODD = [`it's "quoted" $HOME \`tick\` \\ back`, 'emoji 🧴 \u00e9', 'line1\nline2\x1b[31m', '$(touch /tmp/agent-snooze-pwned)'];
 const recFor = (label) => ({ label, agent: 'claude', idleDays: 4 });
 
 test('wake line (posix): waits with printf + read, starts Node only after Enter', () => {
   const line = wakeTypedLine(recFor('x'), 'posix', 'NODE SCRIPT');
-  assert.match(line, /^printf '.*%s\\n' '.*'; read -r _; eval "\$\(NODE SCRIPT wake --emit --now\)"$/);
+  assert.match(line, /^printf '.*%s\\n' '.*'; read -r _; printf '.*'; eval "\$\(NODE SCRIPT wake --emit --now\)"$/);
   assert.ok(line.indexOf('read -r _') < line.indexOf('NODE SCRIPT'), 'no node before read');
 });
 
 test('wake line (fish): fish read + command substitution, --shell fish', () => {
   const line = wakeTypedLine(recFor('x'), 'fish', 'NODE SCRIPT');
-  assert.match(line, /; read -l _snooze; eval \(NODE SCRIPT wake --emit --now --shell fish\)$/);
+  assert.match(line, /; read -l _snooze; printf '[^']*' '[^']*' '[^']*'; eval \(NODE SCRIPT wake --emit --now --shell fish\)$/);
   assert.equal(fishQ(`a'b\\c`), `'a\\'b\\\\c'`);
 });
 
@@ -472,6 +472,30 @@ test('wake line: odd labels survive real zsh and bash and never execute', () => 
       assert.ok(r.stdout.includes(sleepText(recFor(label))), `${sh}: text shown verbatim for ${JSON.stringify(label)}`);
     }
   }
+  assert.ok(!fs.existsSync('/tmp/agent-snooze-pwned'));
+  fs.rmSync(dir, { recursive: true });
+});
+
+test('wake line sets the tab title (OSC 0 + 2) before the message, and restores it after Enter; real zsh/bash', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'snz-'));
+  const fake = path.join(dir, 'fake.sh');
+  fs.writeFileSync(fake, '#!/bin/sh\necho "echo RESUMED"\n', { mode: 0o755 });
+  for (const sh of ['zsh', 'bash']) {
+    for (const label of [...ODD, 'plain']) {
+      const rec = recFor(label);
+      const r = spawnSync(sh, ['-c', wakeTypedLine(rec, 'posix', shq(fake))], { input: '\n', encoding: 'utf8' });
+      assert.equal(r.status, 0, r.stderr);
+      const t = sleepTitle(rec), p = plainTitle(rec);
+      assert.ok(t.startsWith('💤 ') && !/[\u0000-\u001f\u007f]/.test(t), 'title has no control chars');
+      const sleepOsc = `\x1b]0;${t}\x07\x1b]2;${t}\x07`;
+      const plainOsc = `\x1b]0;${p}\x07\x1b]2;${p}\x07`;
+      const i = r.stdout.indexOf(sleepOsc);
+      assert.ok(i >= 0, `${sh}: sleep title set for ${JSON.stringify(label)}`);
+      assert.ok(i < r.stdout.indexOf(sleepText(rec)), 'title before message');
+      assert.ok(r.stdout.indexOf(plainOsc) > i, `${sh}: plain title restored`);
+    }
+  }
+  assert.match(wakeTypedLine(recFor('x'), 'fish', 'C'), /printf '[^']*033\]0;%s[^']*' '💤 x \(claude\)'/);
   assert.ok(!fs.existsSync('/tmp/agent-snooze-pwned'));
   fs.rmSync(dir, { recursive: true });
 });
