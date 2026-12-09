@@ -10,7 +10,7 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd -P)"
 SNOOZE=(node "$ROOT/bin/agent-snooze.js")
 CM="$(command -v cmux || echo /Applications/cmux.app/Contents/Resources/bin/cmux)"
 NAME="SNZ-REAL"
-DIR="$ROOT/.tmp-cmux-real-$$"   # inside the (already trusted) project folder, so claude skips the trust screen
+DIR="$HOME/.agent-snooze-livetest"   # fixed folder: Claude asks to trust it once (answer Yes), later runs skip the screen
 WS=""; SURF=""; PID=""; NEW=""; SID=""; FAILED=0
 export AGENT_SNOOZE_EXPERIMENTAL_CMUX=1
 
@@ -25,8 +25,8 @@ cleanup() {
   sleep 1
   [ -n "$SID" ] && "${SNOOZE[@]}" wake --dismiss --session "claude-$SID" >/dev/null 2>&1
   [ -n "$WS" ] && "$CM" close-workspace --workspace "$WS" >/dev/null 2>&1
-  rm -rf "$DIR"
-  find "$HOME/.claude/projects" -maxdepth 1 -type d -name "*tmp-cmux-real-$$" -exec rm -rf {} + 2>/dev/null
+  rm -f "$DIR"/* 2>/dev/null   # keep the (trusted) folder itself
+  find "$HOME/.claude/projects" -maxdepth 1 -type d -name "*agent-snooze-livetest" -newer "$DIR" -exec rm -rf {} + 2>/dev/null
 }
 trap 'echo; echo "Interrupted"; cleanup; exit 1' INT TERM
 cwd_of() { [ -n "$1" ] && lsof -a -p "$1" -d cwd -Fn 2>/dev/null | sed -n 's/^n//p'; }
@@ -47,7 +47,9 @@ import json,sys
 def w(n):
     if isinstance(n,dict):
         r = n.get("ref") or n.get("id")
-        if isinstance(n.get("tty"),str) and r: print(r); sys.exit(0)
+        tty = n.get("tty") or n.get("ttyName") or n.get("tty_name")
+        is_term = isinstance(tty,str) or n.get("type") == "terminal" or str(n.get("ref","")).startswith("surface:")
+        if is_term and r: print(r); sys.exit(0)
         for v in n.values(): w(v)
     elif isinstance(n,list):
         for v in n: w(v)
@@ -67,9 +69,8 @@ echo "1. Throwaway workspace + tab named $NAME"
 OUT=$("$CM" new-workspace --name snooze-real-test --cwd "$DIR" --focus false 2>&1)
 WS=$(echo "$OUT" | grep -oE 'workspace:[0-9]+|[0-9A-Fa-f]{8}-[0-9A-Fa-f-]{27}' | head -1)
 [ -n "$WS" ] || die "could not create workspace: $OUT"
-sleep 2
-SURF=$(first_surface)
-[ -n "$SURF" ] || die "no terminal surface in $WS"
+for _ in $(seq 1 20); do SURF=$(first_surface); [ -n "$SURF" ] && break; sleep 0.5; done   # terminal may start lazily
+[ -n "$SURF" ] || { echo "  tree:"; "$CM" tree --json --workspace "$WS" 2>&1 | head -c 1500 | sed 's/^/    | /'; echo; die "no terminal surface in $WS"; }
 "$CM" rename-tab --workspace "$WS" --surface "$SURF" "$NAME" >/dev/null 2>&1
 wait_for 5 title_is "$NAME" && ok "workspace $WS, tab $SURF named $NAME" || die "tab did not take the name $NAME"
 
@@ -78,11 +79,16 @@ echo "2. Start a real claude in it (typed into the tab's shell, like a person: c
 "$CM" send-key --workspace "$WS" --surface "$SURF" enter >/dev/null 2>&1
 for _ in $(seq 1 40); do
   PID=$(pid_in_dir); [ -n "$PID" ] && break
-  screen | grep -qi "trust this folder" && "$CM" send-key --workspace "$WS" --surface "$SURF" enter >/dev/null 2>&1
+  if screen | grep -qi "trust this folder" && [ -z "${ASKED:-}" ]; then ASKED=1; echo "  👉 Claude asks to trust the test folder ($DIR). Switch to the SNZ-REAL tab, pick 'Yes, I trust this folder', then come back. Waiting 60s..."; fi
   sleep 0.5
 done
 [ -n "$PID" ] || die "claude did not start in $DIR"
-wait_for 20 test -f "$HOME/.claude/sessions/$PID.json" || die "claude $PID wrote no ~/.claude/sessions/$PID.json (0.2.x finds claude sessions by that file)"
+for _ in $(seq 1 160); do
+  [ -f "$HOME/.claude/sessions/$PID.json" ] && break
+  if [ -z "${ASKED:-}" ] && screen | grep -qi "trust this folder"; then ASKED=1; echo "  👉 Claude asks to trust the test folder ($DIR). Switch to the SNZ-REAL tab, pick 'Yes, I trust this folder', then come back. Waiting up to 80s..."; fi
+  sleep 0.5
+done
+test -f "$HOME/.claude/sessions/$PID.json" || die "claude $PID wrote no ~/.claude/sessions/$PID.json (0.2.x finds claude sessions by that file)"
 SID=$(pidfile_field "$PID" sessionId)
 wait_for 40 sh -c "[ \"\$(python3 -I -c 'import json,sys;print(json.load(open(sys.argv[1])).get(\"status\",\"\"))' '$HOME/.claude/sessions/$PID.json' 2>/dev/null)\" = idle ]" \
   || die "claude $PID never went idle"
