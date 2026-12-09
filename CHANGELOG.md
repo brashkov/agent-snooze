@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.3.0
+
+- cmux is on by default (verified live: snooze, no relaunch, 💤 tab name, Enter resumes the same session). Opt out with `AGENT_SNOOZE_DISABLE_CMUX=1`; `AGENT_SNOOZE_EXPERIMENTAL_CMUX` is gone. Run from a cmux tab: from anywhere else cmux refuses the connection, so agent-snooze logs one hint and uses the TTY message.
+- `repark` for cmux: after a cmux restart surface ids and ttys change. Parked tabs are matched by tab name (customTitle, any leading 💤 ignored) plus cwd, then cwd + label. Two tabs with the same name and folder are skipped, never guessed; a reused surface id with another name is not taken. The 0.2.4 plain-shell safety check applies before typing; the wait line renames the tab to `💤 <name>`; the record gets the new surface and tty. cmux panes now carry the shell pid, tab name and cwd.
+- `repark --session <id>` limits the run to one parked session.
+- New `test/live-cmux-repark.sh` (snooze a throwaway claude, simulate the restart, repark, Enter resumes the same session).
+
 ## 0.2.4
 
 - Safety fix (all terminals): the 💤 line was typed as soon as the pane looked like a shell. cmux restarted Claude in a tab it had restored (`claude --resume`, under a second after the SIGTERM) and the line was typed into the running Claude as a chat message. Now the tab must be at a plain shell with no agent on its tty (fresh `ps -t`: any `claude`/`codex`, an agent-like program in the foreground, or a shell whose argv is starting one) for 1.5 s in a row, checked again right before typing. If an agent shows up, nothing is typed: `ABORT-PARK`, the parked record is removed and the run prints a hint. `repark` follows the same rule.

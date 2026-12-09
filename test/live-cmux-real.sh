@@ -12,7 +12,6 @@ CM="$(command -v cmux || echo /Applications/cmux.app/Contents/Resources/bin/cmux
 NAME="SNZ-REAL"
 DIR="$HOME/.agent-snooze-livetest"   # fixed folder: Claude asks to trust it once (answer Yes), later runs skip the screen
 WS=""; SURF=""; PID=""; NEW=""; SID=""; FAILED=0
-export AGENT_SNOOZE_EXPERIMENTAL_CMUX=1
 
 ok()   { echo "  ✅ $*"; }
 bad()  { echo "  ❌ $*"; FAILED=1; }

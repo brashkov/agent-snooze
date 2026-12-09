@@ -3,7 +3,9 @@
 //
 // Matching a record to a pane, first hit wins:
 //   1. same connector + pane id, when the pane's cwd (if known) is the record's cwd
-//   2. same cwd + same tab label (💤 prefixes ignored), when exactly one free pane fits
+//      (cmux: surface ids can change after a restart, so when both sides have a tab name it must agree too)
+//   2. cmux: same tab name (customTitle, 💤 ignored) + same cwd, when exactly one free tab fits
+//   3. same cwd + same tab label (💤 prefixes ignored), when exactly one free pane fits
 // The pane must sit at a plain shell (connector atShell). A pane that already shows this record's prompt
 // (same boot, same pane, same shell pid) is left alone.
 import fs from 'node:fs';
@@ -24,13 +26,20 @@ export function matchRecords(records, panes, { rp = real } = {}) {
   for (const rec of records) {
     const free = panes.filter((p) => !used.has(key(p)));
     let pane = null, how = null;
+    const wantName = rec.pane?.connector === 'cmux' && rec.tabName ? stripZz(rec.tabName) : null;
+    const nameOf = (p) => stripZz(p.tabName ?? p.label);
     if (rec.pane) {
       const byId = free.find((p) => p.connector === rec.pane.connector && p.id === rec.pane.id);
-      if (byId && (!byId.cwd || samePath(byId.cwd, rec.cwd, rp))) { pane = byId; how = 'pane id'; }
+      if (byId && (!byId.cwd || samePath(byId.cwd, rec.cwd, rp)) && !(wantName && nameOf(byId) !== wantName)) { pane = byId; how = 'pane id'; }
+    }
+    if (!pane && wantName) {
+      const fits = free.filter((p) => p.connector === 'cmux' && samePath(p.cwd, rec.cwd, rp) && nameOf(p) === wantName);
+      if (fits.length === 1) { pane = fits[0]; how = 'tab name + cwd'; }
+      else if (fits.length > 1) { out.push({ rec, pane: null, reason: `${fits.length} tabs named "${wantName}" in the same folder; not guessing` }); continue; }
     }
     if (!pane) {
       const want = stripZz(rec.pane?.label ?? rec.label);
-      const fits = free.filter((p) => samePath(p.cwd, rec.cwd, rp) && stripZz(p.label) === want);
+      const fits = free.filter((p) => samePath(p.cwd, rec.cwd, rp) && (stripZz(p.label) === want || (wantName && p.connector === 'cmux' && nameOf(p) === wantName)));
       if (fits.length === 1) { pane = fits[0]; how = 'cwd + label'; }
       else if (fits.length > 1) { out.push({ rec, pane: null, reason: `${fits.length} tabs match cwd + label; not guessing` }); continue; }
     }

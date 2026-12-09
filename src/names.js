@@ -26,6 +26,22 @@ export function cmuxTabName(tty, env = process.env) {
   return null;
 }
 
+/** Every terminal panel in cmux's saved session file: Map tty -> { customTitle, directory }. Empty when unreadable. */
+export function cmuxPanels(env = process.env) {
+  const out = new Map();
+  let j;
+  try { j = JSON.parse(fs.readFileSync(cmuxSessionFile(env), 'utf8')); } catch { return out; }
+  for (const w of j?.windows ?? []) for (const ws of w?.tabManager?.workspaces ?? []) for (const p of ws?.panels ?? []) {
+    const tty = normTty(p?.ttyName);
+    if (!tty) continue;
+    out.set(tty, {
+      customTitle: typeof p.customTitle === 'string' && p.customTitle.trim() ? p.customTitle.trim() : null,
+      directory: typeof p.directory === 'string' && p.directory ? p.directory : null,
+    });
+  }
+  return out;
+}
+
 /** Claude's /rename name for a session: the last custom-title line of its transcript, or null. */
 export function claudeRenameName(file) {
   if (!file) return null;

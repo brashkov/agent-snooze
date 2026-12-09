@@ -352,11 +352,11 @@ test('cmux: tolerant tree parse keeps only terminals with a tty', () => {
 });
 
 test('cmux: unavailable outside cmux (cmuxOnly socket) with a log hint; typeLine sends text then Enter', () => {
-  const env = { PATH: '', AGENT_SNOOZE_CMUX: '/bin/cmux', AGENT_SNOOZE_EXPERIMENTAL_CMUX: '1', AGENT_SNOOZE_HOME: fs.mkdtempSync(path.join(os.tmpdir(), 'as-')) };
+  const env = { PATH: '', AGENT_SNOOZE_CMUX: '/bin/cmux', AGENT_SNOOZE_HOME: fs.mkdtempSync(path.join(os.tmpdir(), 'as-')) };
   const run = (cmd) => ({ ok: cmd === 'pgrep', stdout: '1\n', stderr: '' });
-  assert.equal(cmux.available({ run, env: { ...env, AGENT_SNOOZE_EXPERIMENTAL_CMUX: '', CMUX_SURFACE_ID: 'x' } }), false, 'off by default (experimental)');
+  assert.equal(cmux.available({ run, env: { ...env, AGENT_SNOOZE_DISABLE_CMUX: '1', CMUX_SURFACE_ID: 'x' } }), false, 'opt-out');
   assert.equal(cmux.available({ run, env }), false);
-  assert.match(fs.readFileSync(path.join(env.AGENT_SNOOZE_HOME, 'agent-snooze.log'), 'utf8'), /cmuxOnly/);
+  assert.match(fs.readFileSync(path.join(env.AGENT_SNOOZE_HOME, 'agent-snooze.log'), 'utf8'), /run from a cmux tab/);
   assert.equal(cmux.available({ run, env: { ...env, CMUX_SURFACE_ID: 'x' } }), true);
   const seen = [];
   const rec = (cmd, args) => { seen.push(args); return { ok: true, stdout: '', stderr: '' }; };
@@ -1155,5 +1155,96 @@ test('repark: will not type into a tab where an agent runs (even if the connecto
   reparkRun({ records: [rec], panes, procs: new Map(), env, run, log: (l) => log.push(l), apply: true, boot: 0, gate: { stableMs: 0, sleep: () => {} } });
   assert.ok(!calls.some((c) => c.startsWith('send-keys')), 'nothing typed');
   assert.ok(log.some((l) => /SKIP .*not typing \(claude pid 901/.test(l)), log.join('\n'));
+  fs.rmSync(home, { recursive: true });
+});
+
+// ---------- 0.3.0: cmux on by default, repark after a cmux restart ----------
+test('cmux: on by default inside cmux, opt-out env, hint outside cmux says "run from a cmux tab"', () => {
+  const env = { PATH: '', AGENT_SNOOZE_CMUX: '/bin/cmux', CMUX_SURFACE_ID: 'x', AGENT_SNOOZE_HOME: fs.mkdtempSync(path.join(os.tmpdir(), 'as-')) };
+  const run = (cmd) => ({ ok: cmd === 'pgrep', stdout: '1\n', stderr: '' });
+  assert.equal(cmux.available({ run, env }), true, 'no experimental flag needed');
+  assert.equal(cmux.available({ run, env: { ...env, AGENT_SNOOZE_DISABLE_CMUX: '1' } }), false);
+  assert.equal(cmux.available({ run, env: { ...env, AGENT_SNOOZE_EXPERIMENTAL_CMUX: '0' } }), true);
+});
+
+test('matchRecords (cmux): renamed surface ids match by tab name + cwd; 💤 prefix ignored; collisions and wrong-name id reuse are skipped', () => {
+  const rec = (id, name, cwd, surf) => R2(id, { cwd, tabName: name, label: name, pane: { connector: 'cmux', id: surf, label: name } });
+  const A = rec(ID1, 'Alpha', '/w/a', 'surface:2');
+  const B = rec(ID2, 'Beta', '/w/b', 'surface:3');
+  const C = rec('99999999-0000-0000-0000-000000000000', 'Dup', '/w/c', 'surface:4');
+  const D = rec('88888888-0000-0000-0000-000000000000', 'Delta', '/w/d', 'surface:5');
+  const cm = (id, label, cwd, extra = {}) => ({ connector: 'cmux', id, label, tabName: label, cwd, ...extra });
+  const panes = [
+    cm('surface:7', '💤 Alpha', '/w/a'),               // Alpha is now surface:7
+    cm('surface:3', 'Other', '/w/b'),                  // old Beta id, now a different tab in the same folder
+    cm('surface:11', 'Dup', '/w/c'), cm('surface:12', 'Dup', '/w/c'),
+    cm('surface:5', 'Delta', '/w/d'),                  // same id still
+  ];
+  const m = matchRecords([A, B, C, D], panes, { rp: idRp });
+  assert.equal(m[0].pane.id, 'surface:7'); assert.equal(m[0].how, 'tab name + cwd');
+  assert.equal(m[1].pane, null); assert.match(m[1].reason, /no matching tab/, 'a reused id with another name is not Beta');
+  assert.equal(m[2].pane, null); assert.match(m[2].reason, /2 tabs named "Dup".*not guessing/);
+  assert.equal(m[3].pane.id, 'surface:5'); assert.equal(m[3].how, 'pane id');
+  // fallback: no tab name on the record, cwd + label still works
+  const E = R2(ID1, { cwd: '/w/e', label: 'Echo', pane: { connector: 'cmux', id: 'surface:9', label: 'Echo' } });
+  const e = matchRecords([E], [cm('surface:20', 'Echo', '/w/e')], { rp: idRp });
+  assert.equal(e[0].pane.id, 'surface:20'); assert.equal(e[0].how, 'cwd + label');
+});
+
+test('cmux repark end to end with a fake cmux tree: types into the restored plain shell only; running claude and collisions skipped', () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'snz-cx-'));
+  const sessionFile = path.join(home, 'session.json');
+  fs.writeFileSync(sessionFile, JSON.stringify({ windows: [{ tabManager: { workspaces: [{ panels: [
+    { ttyName: 'ttys070', customTitle: '💤 Alpha', directory: '/w/a' },
+  ] }] } }] }));
+  const env = { AGENT_SNOOZE_HOME: home, AGENT_SNOOZE_CMUX: '/fake/cmux', AGENT_SNOOZE_CMUX_SESSION_FILE: sessionFile, PATH: '' };
+  const rec = (id, name, cwd, surf, tty) => writeParked(R2(id, { cwd, tabName: name, label: name, tty: `/dev/${tty}`, method: 'cmux', pane: { connector: 'cmux', id: surf, label: name, shellPid: 5 } }), env);
+  const A = rec(ID1, 'Alpha', '/w/a', 'surface:2', 'ttys010');
+  const B = rec(ID2, 'Beta', '/w/b', 'surface:3', 'ttys011');
+  const C = rec('99999999-0000-0000-0000-000000000000', 'Dup', '/w/c', 'surface:4', 'ttys012');
+  const tree = { windows: [{ workspaces: [{ ref: 'workspace:1', panes: [{ surfaces: [
+    { ref: 'surface:7', title: '💤 Alpha', tty: '/dev/ttys070', type: 'terminal', directory: '/w/a' },
+    { ref: 'surface:8', title: 'Beta', tty: '/dev/ttys071', type: 'terminal', directory: '/w/b' },
+    { ref: 'surface:9', title: 'Dup', tty: '/dev/ttys072', type: 'terminal', directory: '/w/c' },
+    { ref: 'surface:10', title: 'Dup', tty: '/dev/ttys073', type: 'terminal', directory: '/w/c' },
+  ] }] }] }] };
+  const rows = { ttys070: [[900, 'Ss+', '-zsh']], ttys071: [[910, 'Ss', '-zsh'], [911, 'S+', 'claude']], ttys072: [[920, 'Ss+', '-zsh']], ttys073: [[930, 'Ss+', '-zsh']] };
+  const sent = [];
+  const fakeRun = (cmd, args) => {
+    if (cmd === 'ps') {
+      const r = rows[args[1]] || [];
+      if (args.includes('pid=,args=')) return { ok: true, stdout: r.map(([p, , c]) => `${p} ${c}`).join('\n') + '\n', stderr: '' };
+      if (args.includes('pid=,comm=')) return { ok: true, stdout: r.map(([p, , c]) => `${p} ${c}`).join('\n') + '\n', stderr: '' };
+      if (args.includes('stat=,comm=')) return { ok: true, stdout: r.map(([, s, c]) => `${s} ${c}`).join('\n') + '\n', stderr: '' };
+      return { ok: true, stdout: r.map(([p, s, c]) => `${p} ${s} ${c}`).join('\n') + '\n', stderr: '' };
+    }
+    if (args[0] === 'tree') return { ok: true, stdout: JSON.stringify(tree), stderr: '' };
+    sent.push(args);
+    return { ok: true, stdout: '', stderr: '' };
+  };
+  const panes = cmux.listPanes({ run: fakeRun, env });
+  assert.deepEqual(panes.map((p) => [p.id, p.cwd, p.tabName ?? null, p.shellPid]), [
+    ['surface:7', '/w/a', '💤 Alpha', 900], ['surface:8', '/w/b', null, 910], ['surface:9', '/w/c', null, 920], ['surface:10', '/w/c', null, 930]]);
+  const log = [];
+  const go = (apply) => reparkRun({ records: [A, B, C], panes, procs: new Map(), env, run: fakeRun, log: (l) => log.push(l), apply, boot: 0, gate: { stableMs: 0, sleep: () => {} } });
+  go(false);
+  assert.equal(sent.length, 0, 'dry run types nothing');
+  assert.ok(log.some((l) => /WOULD-REPARK claude 11111111 .*cmux surface:7 .*matched by tab name \+ cwd/.test(l)), log.join('\n'));
+  assert.ok(log.some((l) => /SKIP claude 66666666 .*not at a plain shell/.test(l)), 'Beta: claude still running in the tab');
+  assert.ok(log.some((l) => /SKIP claude 99999999 .*2 tabs named "Dup"/.test(l)));
+  go(true);
+  const typedTo = sent.filter((a) => a[0] === 'send').map((a) => a[a.indexOf('--surface') + 1]);
+  assert.deepEqual(typedTo, ['surface:7'], 'typed only into the restored plain shell');
+  const line = sent.find((a) => a[0] === 'send').at(-1);
+  assert.match(line, /is asleep/); assert.match(line, /rename-tab --surface "\$CMUX_SURFACE_ID" '💤 Alpha'/);
+  assert.ok(sent.some((a) => a[0] === 'send-key' && a.includes('surface:7') && a.includes('enter')));
+  const after = findParked(ID1, env);
+  assert.equal(after.pane.id, 'surface:7'); assert.equal(after.tty, '/dev/ttys070'); assert.equal(after.pane.shellPid, 900);
+  assert.equal(findParked(ID2, env).pane.id, 'surface:3', 'skipped records untouched');
+  // typing right after: the 0.2.4 gate refuses if claude appears on the restored tab's tty
+  rows.ttys070 = [[900, 'Ss', '-zsh'], [950, 'S+', 'claude']];
+  sent.length = 0;
+  reparkRun({ records: [findParked(ID1, env)], panes, procs: new Map(), env, run: fakeRun, log: (l) => log.push(l), apply: true, force: true, boot: 0, gate: { stableMs: 0, sleep: () => {} } });
+  assert.equal(sent.length, 0, 'never types into a tab running claude');
   fs.rmSync(home, { recursive: true });
 });

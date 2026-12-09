@@ -2,6 +2,7 @@
 //   cmux tree --json                                -> tabs/surfaces; each terminal surface carries its tty
 //   cmux send --surface X <text>  +  cmux send-key --surface X enter
 //
+// On by default since 0.3.0 (verified live 2026-12-09). Opt out with AGENT_SNOOZE_DISABLE_CMUX=1.
 // Socket limit: cmux's socket defaults to mode "cmuxOnly": only processes spawned INSIDE a cmux terminal may
 // connect. From anywhere else (launchd, cron, another terminal) every call fails with "Broken pipe". So:
 //   - available() is true only when running inside cmux (CMUX_SURFACE_ID or CMUX_WORKSPACE_ID set) or when the
@@ -12,13 +13,14 @@
 // whole tree for objects that have a `tty` string plus an id/ref, and keeps a title when one is present.
 import { run as defaultRun } from '../proc.js';
 import { normTty } from '../tty.js';
+import { cmuxPanels } from '../names.js';
 import { SHELLS } from '../config.js';
 import { makeLogger } from '../log.js';
 import { which } from './which.js';
 
 const bin = (env) => env.AGENT_SNOOZE_CMUX || which('cmux', ['/Applications/cmux.app/Contents/Resources/bin', '/opt/homebrew/bin', '/usr/local/bin'], env);
 
-export const HINT = 'cmux sessions found but its socket is cmuxOnly: run agent-snooze from a tab inside cmux (or start cmux with CMUX_SOCKET_MODE=allowAll and set AGENT_SNOOZE_CMUX_ALLOW_ALL=1)';
+export const HINT = 'cmux is running but agent-snooze was not started from a cmux tab (its socket only accepts its own tabs): run from a cmux tab. Falling back to the 💤 message in the tab (set CMUX_SOCKET_MODE=allowAll in cmux and AGENT_SNOOZE_CMUX_ALLOW_ALL=1 to run from elsewhere)';
 
 export function insideCmux(env) {
   return !!(env.CMUX_SURFACE_ID || env.CMUX_WORKSPACE_ID || env.AGENT_SNOOZE_CMUX_ALLOW_ALL);
@@ -42,15 +44,40 @@ export function parseCmuxTree(json) {
     const id = n.ref || n.id || n.surface_id || n.surface;
     if (tty && id && !seen.has(String(id))) {
       seen.add(String(id));
+      const custom = [n.customTitle, n.custom_title].find((v) => typeof v === 'string' && v.trim());
+      const dir = [n.directory, n.cwd, n.currentDirectory, n.current_directory].find((v) => typeof v === 'string' && v);
       panes.push({
         connector: 'cmux', id: String(id), tty, shellPid: null, foregroundPid: null, current: null,
         label: (typeof n.title === 'string' && n.title) || next.title || String(id), busy: null,
         ...(next.workspace ? { workspace: next.workspace } : {}),
+        ...(custom ? { tabName: custom.trim() } : {}),
+        ...(dir ? { cwd: dir } : {}),
       });
     }
     for (const v of Object.values(n)) if (v && typeof v === 'object') walk(v, next);
   };
   walk(j, {});
+  return panes;
+}
+
+/**
+ * Fill what repark needs and the tree may not say: the tab's own name (cmux's saved session file, by tty) and the
+ * shell's pid (lowest shell pid on the tty; a new pid after a cmux restart tells repark the 💤 line is gone).
+ * The cwd is left to the caller (live, from the shell pid); the session file's directory is only a last resort.
+ */
+export function enrichPanes(panes, { run = defaultRun, env = process.env } = {}) {
+  const saved = cmuxPanels(env);
+  for (const p of panes) {
+    const s = saved.get(p.tty);
+    if (s && !p.tabName && s.customTitle) p.tabName = s.customTitle;
+    const r = run('ps', ['-t', p.tty.replace('/dev/', ''), '-o', 'pid=,comm='], { env });
+    if (r?.ok) {
+      const pids = String(r.stdout).split('\n').map((l) => /^\s*(\d+)\s+(.+)$/.exec(l))
+        .filter((m) => m && SHELLS.includes(m[2].trim().split('/').pop().replace(/^-/, ''))).map((m) => Number(m[1]));
+      if (pids.length) p.shellPid = Math.min(...pids);
+    }
+    if (!p.shellPid && !p.cwd && s?.directory) p.cwd = s.directory;
+  }
   return panes;
 }
 
@@ -63,9 +90,7 @@ export default {
   /** Never launches cmux and never connects from outside it (the call would just break the pipe). */
   available({ run = defaultRun, env = process.env } = {}) {
     if (!bin(env)) return false;
-    // Experimental: not yet verified live (2026-11-18). Off unless AGENT_SNOOZE_EXPERIMENTAL_CMUX=1;
-    // cmux sessions still get the TTY message fallback.
-    if (env.AGENT_SNOOZE_EXPERIMENTAL_CMUX !== '1') return false;
+    if (env.AGENT_SNOOZE_DISABLE_CMUX === '1') return false;
     if (insideCmux(env)) return true;
     if (!hinted && run('pgrep', ['-x', 'cmux'], { env }).ok) { hinted = true; makeLogger({ mode: 'WARN', env })(HINT); }
     return false;
@@ -75,7 +100,9 @@ export default {
     const b = bin(env);
     if (!b) return [];
     const r = run(b, ['tree', '--json'], { env, timeout: 20_000 });
-    return r.ok ? parseCmuxTree(r.stdout) : [];
+    const panes = r.ok ? parseCmuxTree(r.stdout) : [];
+    enrichPanes(panes, { run, env });
+    return panes;
   },
 
   atShell(pane, { run = defaultRun, env = process.env } = {}) {

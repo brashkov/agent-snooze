@@ -23,7 +23,7 @@ Usage:
                                                          (--session ID: that parked session, not this tty)
   agent-snooze parked [--json]                           show parked sessions (alias: list)
   agent-snooze is-parked <sessionId>                     exit 0 if that session is parked, else 1
-  agent-snooze repark [--apply] [--force]                after a reboot: show the 💤 prompt again in
+  agent-snooze repark [--apply] [--force] [--session ID] after a reboot: show the 💤 prompt again in
                                                          matching tabs that sit at a plain shell
   agent-snooze schedule on|off|status [--days N]         daily --apply run at 10:00 (macOS LaunchAgent;
                                                          Linux: prints a cron line)
@@ -142,8 +142,10 @@ function isParkedCmd(o) {
 
 function reparkCmd(o) {
   const log = makeLogger({ mode: o.apply ? 'REPARK' : 'REPARK-DRY' });
-  const { procs, records } = currentParked(log);
-  if (!records.length) { log('nothing is parked'); return 0; }
+  const parked = currentParked(log);
+  const { procs } = parked;
+  const records = o.session ? parked.records.filter((r) => r.sessionId.startsWith(o.session) || `${r.agent}-${r.sessionId}`.startsWith(o.session)) : parked.records;
+  if (!records.length) { log(o.session ? `nothing parked matches --session ${o.session}` : 'nothing is parked'); return 0; }
   const ctx = { run, env: process.env, procs };
   const panes = listAllPanes(ctx);
   const need = panes.filter((p) => !p.cwd && p.shellPid).map((p) => p.shellPid);
