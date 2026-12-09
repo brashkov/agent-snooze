@@ -5,9 +5,9 @@
 //   3. tty: write a 💤 message to the tty; the user runs `agent-snooze wake`
 import fs from 'node:fs';
 import path from 'node:path';
-import { hooksDir, SHELL_WAIT_MS } from './config.js';
-import { ttyKey, writeToTty } from './tty.js';
-import { ancestors, alive, sleepMs, waitFor } from './proc.js';
+import { hooksDir, SHELL_WAIT_MS, TYPE_STABLE_MS, SHELLS } from './config.js';
+import { ttyKey, writeToTty, normTty } from './tty.js';
+import { ancestors, alive, sleepMs, run as defaultRun } from './proc.js';
 import { closeProcess } from './close.js';
 import { connectorFor } from './terminals/index.js';
 import { selfCommand } from './invoke.js';
@@ -105,11 +105,88 @@ export function hookShellFor(session, procs, env) {
   return ancestors(procs, session.pid).has(pid) ? pid : null;
 }
 
-export function parkMethod(session, pane, procs, env) {
+export function parkMethod(session, pane, procs, env, connector = connectorFor) {
   if (hookShellFor(session, procs, env)) return 'hook';
-  if (pane && connectorFor(pane)?.canType) return pane.connector;
+  if (pane && connector(pane)?.canType) return pane.connector;
   return 'tty';
 }
+
+// ---------- typing gate (all connectors) ----------
+// Typed text lands in whatever runs in the tab. If the terminal restarted the agent by itself (cmux does this for
+// tabs it restored), the wait line would become a prompt to the agent. So before typing, the tab must be at a plain
+// shell with no agent on its tty, continuously for TYPE_STABLE_MS, and we type right after the last check.
+
+/** Agent programs: anywhere on the tty they mean "an agent is back". */
+const AGENT_ANYWHERE = /^(claude|codex)$/i;
+/** In the foreground they are an agent too (npm installs run as node; other agent CLIs). */
+const AGENT_FOREGROUND = /^(claude|codex|node|bun|deno|gemini|cursor-agent|opencode|amp|droid|copilot|qodercli|kiro-cli|grok|kimi)$/i;
+/** A foreground shell whose argv names an agent is starting one (cmux's resume script, `zsh -lic 'claude --resume'`). */
+const AGENT_ARGV = /(^|[\s/'"=])(claude|codex)([\s'"]|$|-[\w-]*\.(zsh|sh|bash))/i;
+
+/**
+ * What runs on this tty right now (fresh ps). Pure apart from `run`.
+ * @returns {{state: 'ready'|'agent'|'busy'|'unknown', why: string}}
+ */
+export function ttyState(tty, { run = defaultRun, killedPid = null, isAlive = alive } = {}) {
+  if (killedPid && isAlive(killedPid)) return { state: 'agent', why: `pid ${killedPid} is still alive` };
+  const dev = normTty(tty);
+  if (!dev) return { state: 'unknown', why: 'no tty to check' };
+  const t = dev.slice(5);
+  const a = run('ps', ['-t', t, '-o', 'pid=,stat=,comm=']);
+  if (!a.ok) return { state: 'unknown', why: 'ps found nothing on the tty' };
+  const b = run('ps', ['-t', t, '-o', 'pid=,args=']);
+  const argv = new Map();
+  for (const l of String(b.stdout || '').split('\n')) { const m = /^\s*(\d+)\s+(.*)$/.exec(l); if (m) argv.set(Number(m[1]), m[2]); }
+  const rows = [];
+  for (const l of String(a.stdout).split('\n')) {
+    const m = /^\s*(\d+)\s+(\S+)\s+(.+)$/.exec(l);
+    if (m) rows.push({ pid: Number(m[1]), fg: m[2].includes('+'), name: path.basename(m[3].trim()).replace(/^-/, '') });
+  }
+  const agent = rows.find((r) => AGENT_ANYWHERE.test(r.name));
+  if (agent) return { state: 'agent', why: `${agent.name} pid ${agent.pid} is running in the tab` };
+  const fg = rows.filter((r) => r.fg);
+  if (!fg.length) return { state: 'busy', why: 'no foreground process' };
+  for (const r of fg) {
+    if (SHELLS.includes(r.name)) continue;
+    return AGENT_FOREGROUND.test(r.name)
+      ? { state: 'agent', why: `${r.name} pid ${r.pid} is in the foreground` }
+      : { state: 'busy', why: `${r.name} is in the foreground` };
+  }
+  const starting = fg.find((r) => AGENT_ARGV.test(argv.get(r.pid) || ''));
+  if (starting) return { state: 'busy', why: `shell is starting an agent: ${(argv.get(starting.pid) || '').slice(0, 80)}` };
+  return { state: 'ready', why: 'plain shell' };
+}
+
+/**
+ * Poll `check` until it says ready for `stableMs` in a row (returns right after that last check, so the caller types
+ * at once), it says agent (returns at once), or `waitMs` passes. Pure: clock and sleep injected.
+ */
+export function typeGate({ check, waitMs = SHELL_WAIT_MS, stableMs = TYPE_STABLE_MS, stepMs = 250, sleep = sleepMs, now = Date.now }) {
+  const end = now() + waitMs + stableMs;
+  let since = null, last = { state: 'unknown', why: 'not checked' };
+  for (;;) {
+    last = check();
+    if (last.state === 'agent') return last;
+    if (last.state === 'ready') {
+      if (since === null) since = now();
+      if (now() - since >= stableMs) return last;
+    } else since = null;
+    if (now() >= end) return { state: 'timeout', why: last.why };
+    sleep(stepMs);
+  }
+}
+
+/** One gate check for a pane: plain shell by ps on the tty AND by the connector. */
+export function paneCheck(conn, pane, tty, ctx, { killedPid = null, isAlive = alive } = {}) {
+  return () => {
+    const s = ttyState(tty, { run: ctx.run, killedPid, isAlive });
+    if (s.state !== 'ready') return s;
+    return conn.atShell(pane, ctx) ? s : { state: 'busy', why: `${conn.name} says the tab is not at a shell` };
+  };
+}
+
+export const RELAUNCH_HINT = 'The terminal started the agent again by itself, so nothing was typed into it. '
+  + 'Turn off its agent auto-restart for that tab (cmux: Settings > Terminal > Resume Agent Sessions on Reopen), then try again.';
 
 function ttyMessage(rec) {
   return `\r\n\x1b[1m💤 ${rec.label} is asleep (idle ${rec.idleDays}d).\x1b[0m Run \x1b[1magent-snooze wake\x1b[0m to resume it.\r\n`;
@@ -131,16 +208,21 @@ export function unmarkPane(rec, ctx) {
 /**
  * Snooze one evaluated candidate. Returns { ok, how, method, ms, freedMb } and logs every step.
  */
-export function snooze(c, { procs, env = process.env, log, run, timeoutMs }) {
+export function snooze(c, {
+  procs, env = process.env, log, run = defaultRun, timeoutMs,
+  // injectable for tests
+  isAlive = alive, close = closeProcess, connector = connectorFor, sleep = sleepMs, now = Date.now,
+  waitMs = SHELL_WAIT_MS, stableMs = TYPE_STABLE_MS,
+}) {
   const { session, pane, adapter } = c;
   const tag = `${session.agent} pid ${session.pid} ${session.sessionId.slice(0, 8)}${pane ? ` [${pane.connector} ${pane.id}]` : ''}`;
 
   // Re-check right before acting.
-  if (!alive(session.pid)) { log(`ABORT ${tag}: process already gone`); return { ok: false }; }
+  if (!isAlive(session.pid)) { log(`ABORT ${tag}: process already gone`); return { ok: false }; }
   const changed = adapter.recheck?.(session);
   if (changed) { log(`ABORT ${tag}: ${changed}`); return { ok: false }; }
 
-  const method = parkMethod(session, pane, procs, env);
+  const method = parkMethod(session, pane, procs, env, connector);
   const resume = adapter.resumeCommand(session);
   const renameName = session.name || (session.agent === 'claude' && session.home
     ? claudeRenameName(findTranscript(session.home, session.sessionId)) : null);
@@ -159,7 +241,14 @@ export function snooze(c, { procs, env = process.env, log, run, timeoutMs }) {
   const hookMarker = method === 'hook' ? hookParkedFile(session.tty, env) : null;
   if (hookMarker) fs.writeFileSync(hookMarker, `${hookShellFor(session, procs, env)} ${recordKey(rec)}\n`);
 
-  const closed = closeProcess(session.pid, { timeoutMs });
+  const ctx = { run, env };
+  const conn = method !== 'hook' && method !== 'tty' ? connector(pane) : null;
+  // Stop the terminal from restarting the agent once it exits (cmux: clear the tab's resume binding).
+  if (conn?.beforeClose) {
+    try { const note = conn.beforeClose(pane, ctx); if (note) log(`${tag}: ${note}`); } catch (e) { log(`WARN ${tag}: ${e.message}`); }
+  }
+
+  const closed = close(session.pid, { timeoutMs });
   if (!closed.ok) {
     removeParked(rec, env);
     log(`FAIL ${tag}: still alive ${Math.round(closed.ms / 1000)}s after SIGTERM; left alone`);
@@ -168,15 +257,19 @@ export function snooze(c, { procs, env = process.env, log, run, timeoutMs }) {
   const slow = closed.ms > 5000 ? ` (slow exit ${Math.round(closed.ms / 1000)}s)` : '';
 
   let shown = method;
-  const ctx = { run, env };
-  if (method !== 'hook' && method !== 'tty') {
-    const conn = connectorFor(pane);
-    if (waitFor(() => conn.atShell(pane, ctx), SHELL_WAIT_MS)) {
-      sleepMs(700); // let the shell draw its prompt
+  if (conn) {
+    // HARD RULE: type only into a plain shell that stayed plain for stableMs; never into an agent.
+    const g = typeGate({ check: paneCheck(conn, pane, session.tty || pane.tty, ctx, { killedPid: session.pid, isAlive }), waitMs, stableMs, sleep, now });
+    if (g.state === 'agent') {
+      removeParked(rec, env);
+      log(`ABORT-PARK ${tag}: terminal relaunched the agent (${g.why}); nothing typed, parked record removed`);
+      return { ok: false, aborted: 'relaunched', why: g.why, hint: conn.relaunchHint || RELAUNCH_HINT };
+    }
+    if (g.state === 'ready') {
       const t = conn.typeLine(pane, wakeTypedLine(rec, shellKind(session, pane, procs)), ctx);
       if (!t.ok) { log(`WARN ${tag}: typing wake command failed (${t.error}); using tty message`); shown = 'tty'; }
     } else {
-      log(`WARN ${tag}: pane not back at a shell after ${SHELL_WAIT_MS / 1000}s; using tty message`);
+      log(`WARN ${tag}: tab not at a steady plain shell after ${Math.round((waitMs + stableMs) / 1000)}s (${g.why}); using tty message`);
       shown = 'tty';
     }
   }

@@ -141,6 +141,10 @@ Each entry of `parked --json` has `agent`, `sessionId`, `cwd`, `label`, `connect
 
 "Full" means the 💤 prompt appears in the tab by itself and Enter resumes.
 
+**Safety rule for every terminal.** agent-snooze types the 💤 line only into a tab that sits at a plain shell, with no `claude`/`codex` (or other agent) process on its tty, for 1.5 seconds in a row, and it types right after the last check. If the terminal starts the agent again by itself, nothing is typed: the run logs `ABORT-PARK`, drops the parked record and tells you why.
+
+**cmux notes.** cmux keeps a "resume binding" per tab (from its claude/codex hooks) and can start the agent again in that tab after it exits, notably in tabs it restored after cmux itself relaunched. Before closing an agent in cmux, agent-snooze runs `cmux surface resume clear` for that tab, so cmux does not restart it; on wake, `claude --resume` runs through cmux's claude wrapper again and the binding comes back by itself. A side effect: if cmux restarts while a tab is asleep, it restores a plain shell there; run `agent-snooze repark` to get the 💤 prompt back. cmux also has its own **Agent Hibernation** (`cmux agent-hibernation on`, or `cmux agent hibernate <surface>` for one tab): it frees idle background agents and resumes them when you open the tab. If you only use cmux, that is a good alternative; agent-snooze adds the idle-days rule, the shared parked list and the other terminals. Run agent-snooze from a cmux tab: cmux only accepts commands from its own tabs.
+
 **Kitty setup.** Add to `kitty.conf` and restart Kitty:
 
 ```

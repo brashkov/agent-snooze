@@ -35,6 +35,9 @@ export function parseCmuxTree(json) {
     if (!n || typeof n !== 'object') return;
     const next = { ...ctx };
     for (const k of ['title', 'name']) if (typeof n[k] === 'string' && n[k]) next.title = n[k];
+    const ws = [n.ref, n.id].find((v) => typeof v === 'string' && v.startsWith('workspace:'))
+      || n.workspace_ref || n.workspace_id || (typeof n.workspace === 'string' ? n.workspace : null);
+    if (ws) next.workspace = String(ws);
     const tty = typeof n.tty === 'string' ? normTty(n.tty) : null;
     const id = n.ref || n.id || n.surface_id || n.surface;
     if (tty && id && !seen.has(String(id))) {
@@ -42,6 +45,7 @@ export function parseCmuxTree(json) {
       panes.push({
         connector: 'cmux', id: String(id), tty, shellPid: null, foregroundPid: null, current: null,
         label: (typeof n.title === 'string' && n.title) || next.title || String(id), busy: null,
+        ...(next.workspace ? { workspace: next.workspace } : {}),
       });
     }
     for (const v of Object.values(n)) if (v && typeof v === 'object') walk(v, next);
@@ -83,11 +87,35 @@ export default {
     return fg.length > 0 && fg.every((n) => SHELLS.includes(n));
   },
 
+  /**
+   * Called right before the agent gets SIGTERM. cmux keeps a per-tab "resume binding" (published by its claude/codex
+   * hooks, auto-resume granted). When the agent exits, cmux can run it again in that tab (it did for a tab it had
+   * restored after a cmux relaunch: `claude --resume <id>` came back within a second and our wait line was typed into
+   * it). Clearing the binding stops that. It also means a later cmux relaunch restores a plain shell there, which
+   * `agent-snooze repark` turns back into the 💤 prompt. On wake, `claude --resume` runs through cmux's claude
+   * wrapper again, whose SessionStart hook publishes a fresh binding, so nothing needs restoring by hand.
+   * We do NOT `surface resume set --shell <wait line>`: CLI-set commands are stored for manual restore only and need
+   * the user's approval in cmux before they auto-run, so it would not bring the 💤 prompt back by itself.
+   */
+  beforeClose(pane, { run = defaultRun, env = process.env } = {}) {
+    const b = bin(env);
+    if (!b) return null;
+    const args = ['surface', 'resume', 'clear', '--surface', pane.id, ...(pane.workspace ? ['--workspace', pane.workspace] : [])];
+    const r = run(b, args, { env, timeout: 20_000 });
+    return r.ok ? 'cleared the cmux resume binding so cmux does not restart the agent'
+      : `WARN could not clear the cmux resume binding (${(r.stderr || '').trim().slice(0, 120)}); the typing gate still applies`;
+  },
+
+  relaunchHint: 'cmux started the agent again in that tab by itself, so nothing was typed into it. '
+    + 'cmux restarts agents in tabs it restored (Settings > Terminal > Resume Agent Sessions on Reopen, '
+    + 'or terminal.autoResumeAgentSessions in cmux.json). Turn that off, or use cmux\'s own `cmux agent hibernate <surface>` for that tab.',
+
   typeLine(pane, text, { run = defaultRun, env = process.env } = {}) {
     const b = bin(env);
-    const a = run(b, ['send', '--surface', pane.id, '--', text], { env, timeout: 20_000 });
+    const where = ['--surface', pane.id, ...(pane.workspace ? ['--workspace', pane.workspace] : [])];
+    const a = run(b, ['send', ...where, '--', text], { env, timeout: 20_000 });
     if (!a.ok) return { ok: false, error: a.stderr.trim() };
-    const e = run(b, ['send-key', '--surface', pane.id, 'enter'], { env, timeout: 20_000 });
+    const e = run(b, ['send-key', ...where, 'enter'], { env, timeout: 20_000 });
     return e.ok ? { ok: true } : { ok: false, error: e.stderr.trim() };
   },
 };

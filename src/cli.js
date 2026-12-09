@@ -99,11 +99,16 @@ function snoozeCmd(o) {
   if (!o.apply) { log(`dry run: ${cands.length} of ${results.length} would be snoozed (add --apply)`); return 0; }
 
   let done = 0, freed = 0;
+  const aborted = [];
   for (const c of cands) {
     const res = snooze(c, { procs, env, log, run });
     if (res.ok) { done++; freed += res.freedMb || 0; }
+    else if (res.aborted) aborted.push({ c, res });
   }
   log(`done: snoozed ${done} of ${cands.length}, freed ~${freed}MB`);
+  for (const { c, res } of aborted) {
+    log(`ABORT-PARK ${c.session.agent} ${c.session.sessionId.slice(0, 8)}: ${res.why}. ${res.hint}`);
+  }
   return done === cands.length ? 0 : 1;
 }
 

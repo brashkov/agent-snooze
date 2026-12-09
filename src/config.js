@@ -5,6 +5,9 @@ import path from 'node:path';
 export const DEFAULT_DAYS = 3;
 export const CLOSE_TIMEOUT_MS = 60_000;
 export const SHELL_WAIT_MS = 10_000;
+// Before typing into a tab, it must sit at a plain shell, with no agent on its tty, for this long without a break.
+// Some terminals (cmux) restart the agent by themselves right after it exits; typing then would become a prompt.
+export const TYPE_STABLE_MS = 1_500;
 // Busy by CPU. ps %cpu is a decaying average and jumps around (one idle session read 4, 3, 42, 4, 2).
 // No idle status from the agent: one ps reading over BUSY_CPU_PERCENT is busy (conservative).
 // The agent itself says idle: busy only when CPU stays over SUSTAINED_CPU_PERCENT in every one of

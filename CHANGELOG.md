@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.2.4
+
+- Safety fix (all terminals): the 💤 line was typed as soon as the pane looked like a shell. cmux restarted Claude in a tab it had restored (`claude --resume`, under a second after the SIGTERM) and the line was typed into the running Claude as a chat message. Now the tab must be at a plain shell with no agent on its tty (fresh `ps -t`: any `claude`/`codex`, an agent-like program in the foreground, or a shell whose argv is starting one) for 1.5 s in a row, checked again right before typing. If an agent shows up, nothing is typed: `ABORT-PARK`, the parked record is removed and the run prints a hint. `repark` follows the same rule.
+- cmux: before the SIGTERM, `cmux surface resume clear` on the tab so cmux does not restart the agent. `send`/`send-key` pin `--workspace` when the tree gives one.
+- New `test/live-cmux-real.sh`: real claude in a throwaway cmux workspace; checks no relaunch, binding cleared, 💤 name + message, Enter resumes the same session, name restored.
+
 ## 0.2.3
 
 - cmux: rename the tab the session runs in (`--surface $CMUX_SURFACE_ID`). Without it cmux renamed the focused tab instead.

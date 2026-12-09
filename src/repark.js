@@ -8,7 +8,7 @@
 // (same boot, same pane, same shell pid) is left alone.
 import fs from 'node:fs';
 import { connectorFor } from './terminals/index.js';
-import { wakeTypedLine, shellKind, markPane } from './park.js';
+import { wakeTypedLine, shellKind, markPane, typeGate, paneCheck } from './park.js';
 import { writeParked, shownAtMs, bootTimeMs } from './state.js';
 import { sleepMs } from './proc.js';
 
@@ -53,7 +53,7 @@ export function alreadyShowing(rec, pane, boot) {
  * @param records parked records (already pruned of running sessions)
  * @param panes   every pane from listAllPanes (cwd filled where known)
  */
-export function repark({ records, panes, procs, env, run, log, apply = false, selfTty = null, boot = bootTimeMs(), force = false }) {
+export function repark({ records, panes, procs, env, run, log, apply = false, selfTty = null, boot = bootTimeMs(), force = false, gate = {} }) {
   const typeable = panes.filter((p) => connectorFor(p)?.canType && !(selfTty && p.tty === selfTty));
   const ctx = { run, env };
   let done = 0, would = 0;
@@ -66,6 +66,9 @@ export function repark({ records, panes, procs, env, run, log, apply = false, se
     const conn = connectorFor(pane);
     if (!conn.atShell(pane, ctx)) { log(`SKIP ${tag} [${where}]: tab is not at a plain shell${pane.current ? ` (${pane.current})` : ''}`); continue; }
     if (!apply) { would++; log(`WOULD-REPARK ${tag} [${where}] matched by ${m.how}`); continue; }
+    // Same hard rule as snooze: a plain shell with no agent on the tty, steady for a moment, checked right before typing.
+    const g = typeGate({ check: paneCheck(conn, pane, pane.tty, ctx), waitMs: 0, ...gate });
+    if (g.state !== 'ready') { log(`SKIP ${tag} [${where}]: not typing (${g.why})`); continue; }
     const t = conn.typeLine(pane, wakeTypedLine(rec, shellKind(null, pane, procs)), ctx);
     if (!t.ok) { log(`FAIL ${tag} [${where}]: typing failed (${t.error})`); continue; }
     const next = {

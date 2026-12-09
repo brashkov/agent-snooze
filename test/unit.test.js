@@ -347,7 +347,7 @@ test('wezterm: tty_name maps panes, pane without tty stays unmapped, typeLine pi
 test('cmux: tolerant tree parse keeps only terminals with a tty', () => {
   const panes = parseCmuxTree(fx('cmux-tree.json'));
   assert.equal(panes.length, 1);
-  assert.deepEqual(panes[0], { connector: 'cmux', id: 'surface:1', tty: '/dev/ttys014', shellPid: null, foregroundPid: null, current: null, label: 'my tab', busy: null });
+  assert.deepEqual(panes[0], { connector: 'cmux', id: 'surface:1', tty: '/dev/ttys014', shellPid: null, foregroundPid: null, current: null, label: 'my tab', busy: null, workspace: 'workspace:1' });
   assert.deepEqual(parseCmuxTree('not json'), []);
 });
 
@@ -362,6 +362,9 @@ test('cmux: unavailable outside cmux (cmuxOnly socket) with a log hint; typeLine
   const rec = (cmd, args) => { seen.push(args); return { ok: true, stdout: '', stderr: '' }; };
   assert.deepEqual(cmux.typeLine({ id: 'surface:1' }, 'echo hi', { run: rec, env }), { ok: true });
   assert.deepEqual(seen, [['send', '--surface', 'surface:1', '--', 'echo hi'], ['send-key', '--surface', 'surface:1', 'enter']]);
+  seen.length = 0;
+  cmux.typeLine({ id: 'surface:2', workspace: 'workspace:3' }, 'x', { run: rec, env });
+  assert.deepEqual(seen[0], ['send', '--surface', 'surface:2', '--workspace', 'workspace:3', '--', 'x'], 'pins the workspace when known');
   assert.ok(TERMINALS.includes(kitty) && TERMINALS.includes(wezterm) && TERMINALS.includes(cmux));
 });
 
@@ -820,6 +823,7 @@ test('repark: dry run types nothing; --apply types the session line, updates tty
   ];
   const calls = [];
   const fakeRun = (cmd, args) => {
+    if (cmd === 'ps') return { ok: true, stdout: args.includes('pid=,args=') ? '  900 -zsh\n' : '  900 Ss+ -zsh\n', stderr: '' };
     calls.push(args.join(' '));
     if (args[0] === 'display-message' && args.includes('#{pane_current_command}')) return { ok: true, stdout: args.includes('%5') ? 'vim\n' : 'zsh\n', stderr: '' };
     if (args[0] === 'display-message') return { ok: true, stdout: '', stderr: '' };
@@ -832,7 +836,7 @@ test('repark: dry run types nothing; --apply types the session line, updates tty
   assert.ok(log.some((l) => /WOULD-REPARK claude 11111111 .*tmux %4/.test(l)));
   assert.ok(log.some((l) => /SKIP claude 66666666 .*not at a plain shell \(vim\)/.test(l)));
   calls.length = 0;
-  reparkRun({ records: [rec, rec2], panes, procs: ps, env, run: fakeRun, log: (l) => log.push(l), apply: true, boot: 0 });
+  reparkRun({ records: [rec, rec2], panes, procs: ps, env, run: fakeRun, log: (l) => log.push(l), apply: true, boot: 0, gate: { stableMs: 0, sleep: () => {} } });
   const typed = calls.find((c) => c.startsWith('send-keys -t %4 -l'));
   assert.ok(typed && typed.includes(`--session claude-${ID1}`), typed);
   const after = findParked(ID1, env);
@@ -1016,4 +1020,140 @@ test('wake line with a cmux tab name: cmux rename-tab before and after Enter, on
   assert.ok(!wakeTypedLine(recFor('x'), 'posix', 'C').includes('rename-tab'), 'no tab name, no cmux call');
   assert.match(wakeTypedLine(rec, 'fish', 'C'), /if test -n "\$CMUX_SURFACE_ID"; begin; cmux rename-tab --surface "\$CMUX_SURFACE_ID" '💤 D\\'D'; or /);
   fs.rmSync(dir, { recursive: true });
+});
+
+// ---------- 0.2.4: never type into an agent the terminal restarted ----------
+import { ttyState, typeGate, snooze as snoozeOne } from '../src/park.js';
+
+// ps -t output for a tty, as two calls: comm (pid stat comm) and args (pid args).
+const psTty = (rows) => (cmd, args) => {
+  if (cmd !== 'ps') return { ok: true, stdout: '', stderr: '' };
+  if (!rows.length) return { ok: false, stdout: '', stderr: '' };
+  const wantArgs = args.includes('pid=,args=');
+  return { ok: true, stdout: rows.map((r) => (wantArgs ? `${r[0]} ${r[3] ?? r[2]}` : `${r[0]} ${r[1]} ${r[2]}`)).join('\n') + '\n', stderr: '' };
+};
+
+test('ttyState: plain shell is ready; claude/codex anywhere or node in front is an agent; resume scripts are not ready', () => {
+  const login = [31969, 'Ss', '/usr/bin/login', '/usr/bin/login -flp bo /bin/bash --noprofile --norc -c exec -l /bin/zsh /T/cmux-surface-resume/claude-B06B.zsh'];
+  assert.equal(ttyState('/dev/ttys050', { run: psTty([login, [31990, 'S+', '-/bin/zsh', '-/bin/zsh']]) }).state, 'ready');
+  // the incident: cmux ran `claude --resume` again in the tab
+  const back = ttyState('ttys050', { run: psTty([login, [31990, 'S', '-/bin/zsh'], [40001, 'S+', 'claude', 'claude --resume f73aaed9']]) });
+  assert.equal(back.state, 'agent'); assert.match(back.why, /claude pid 40001/);
+  assert.equal(ttyState('ttys050', { run: psTty([[1, 'S+', '-zsh'], [2, 'S', '/opt/x/codex']]) }).state, 'agent', 'codex in the background still counts');
+  assert.equal(ttyState('ttys050', { run: psTty([[1, 'S', '-zsh'], [2, 'S+', 'node', 'node /usr/local/bin/codex']]) }).state, 'agent');
+  assert.equal(ttyState('ttys050', { run: psTty([[1, 'S+', '-zsh'], [2, 'S', 'node', 'node mcp-server.js']]) }).state, 'ready', 'a leftover background node (MCP server) is not an agent');
+  assert.equal(ttyState('ttys050', { run: psTty([[1, 'S', '-zsh'], [2, 'S+', 'vim']]) }).state, 'busy');
+  // cmux's resume script and `zsh -lic '... claude --resume'` are a shell about to start an agent
+  assert.equal(ttyState('ttys050', { run: psTty([[1, 'S+', 'zsh', '/bin/zsh /var/T/cmux-surface-resume/claude-B06BEBDF-7709.zsh']]) }).state, 'busy');
+  assert.equal(ttyState('ttys050', { run: psTty([[1, 'S+', 'zsh', `zsh -lic { cd -- '/w' ; } && 'claude' '--resume' 'f73a'`]]) }).state, 'busy');
+  assert.equal(ttyState('ttys050', { run: psTty([[1, 'S+', 'zsh', '-zsh /Users/bo/.claude/x']]) }).state, 'ready', '.claude in a path is not an agent');
+  assert.equal(ttyState('ttys050', { run: psTty([]) }).state, 'unknown');
+  assert.equal(ttyState(null, { run: psTty([[1, 'S+', 'zsh']]) }).state, 'unknown');
+  assert.equal(ttyState('ttys050', { run: psTty([[1, 'S+', 'zsh']]), killedPid: 7, isAlive: () => true }).state, 'agent', 'the killed pid still alive');
+});
+
+test('typeGate: needs a steady ready; any agent sighting returns at once; gives up after the wait', () => {
+  const clock = () => { let t = 0; return { now: () => t, sleep: (ms) => { t += ms; } }; };
+  const seq = (states) => { let i = 0; return () => ({ state: states[Math.min(i++, states.length - 1)], why: 'x' }); };
+  let c = clock();
+  assert.equal(typeGate({ check: seq(['busy', 'ready']), waitMs: 5000, stableMs: 1500, ...c }).state, 'ready');
+  assert.ok(c.now() >= 1750, 'waited for the steady window');
+  c = clock();
+  assert.equal(typeGate({ check: seq(['ready', 'ready', 'ready', 'agent']), waitMs: 5000, stableMs: 1500, ...c }).state, 'agent', 'relaunch inside the window wins');
+  c = clock();
+  assert.equal(typeGate({ check: seq(['ready', 'busy', 'ready']), waitMs: 0, stableMs: 1000, ...c }).state, 'timeout', 'a break restarts the window');
+  c = clock();
+  assert.equal(typeGate({ check: seq(['busy']), waitMs: 2000, stableMs: 500, ...c }).state, 'timeout');
+});
+
+// A fake connector + fake tty that change over (fake) time, to replay the cmux race.
+function raceSetup({ relaunchAtMs = null, beforeClose = null } = {}) {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'snz-race-'));
+  const env = { AGENT_SNOOZE_HOME: home, AGENT_SNOOZE_CMUX_SESSION_FILE: path.join(home, 'none.json') };
+  let t = 0, killedAt = null;
+  const typed = [], logs = [], calls = [];
+  const run = (cmd, args) => {
+    const shell = [31990, 'S+', '-/bin/zsh', '-/bin/zsh'];
+    const agentBack = relaunchAtMs != null && killedAt != null && t >= killedAt + relaunchAtMs;
+    const rows = killedAt == null ? [[32064, 'S+', 'claude']] : agentBack ? [[31990, 'S', '-/bin/zsh'], [40001, 'S+', 'claude', 'claude --resume f73a']] : [shell];
+    return psTty(rows)(cmd, args);
+  };
+  const conn = {
+    name: 'fakecmux', canType: true,
+    atShell: () => true, // the connector alone is fooled by a quick relaunch: the gate must not rely on it
+    typeLine: (pane, text) => { typed.push({ at: t, text }); return { ok: true }; },
+    ...(beforeClose ? { beforeClose: (...a) => { calls.push('beforeClose'); return beforeClose(...a); } } : {}),
+  };
+  const c = {
+    session: { agent: 'claude', pid: 32064, sessionId: '7fc7b64c-7789-43b6-a5ac-b3a9c28f0b04', tty: '/dev/ttys050', cwd: '/w' },
+    pane: { connector: 'fakecmux', id: 'surface:2', tty: '/dev/ttys050', label: 'TEST NAME' },
+    adapter: { resumeCommand: (s) => ({ argv: ['claude', '--resume', s.sessionId], cwd: '/w' }), recheck: () => null },
+    idle: 55.7, memMb: 283,
+  };
+  const opts = {
+    procs: new Map(), env, log: (l) => logs.push(l), run,
+    isAlive: () => killedAt == null, close: () => { calls.push('close'); killedAt = t; return { ok: true, ms: 0 }; },
+    connector: (p) => (p?.connector === 'fakecmux' ? conn : null),
+    sleep: (ms) => { t += ms; }, now: () => t, waitMs: 10_000, stableMs: 1500,
+  };
+  return { c, opts, typed, logs, calls, home, env };
+}
+
+test('RACE: terminal relaunches the agent 1s after it exits -> nothing typed, ABORT-PARK, record removed, hint', () => {
+  const r = raceSetup({ relaunchAtMs: 1000 });
+  const res = snoozeOne(r.c, r.opts);
+  assert.equal(res.ok, false); assert.equal(res.aborted, 'relaunched'); assert.match(res.hint, /restart|again/i);
+  assert.equal(r.typed.length, 0, 'NOTHING typed into the relaunched agent');
+  assert.ok(r.logs.some((l) => /^ABORT-PARK claude pid 32064 .*terminal relaunched the agent .*claude pid 40001/.test(l)), r.logs.join('\n'));
+  assert.equal(findParked('7fc7b64c', r.env), null, 'parked record removed');
+  fs.rmSync(r.home, { recursive: true });
+});
+
+test('RACE: relaunch right at the end of the steady window is still caught (last check is right before typing)', () => {
+  const r = raceSetup({ relaunchAtMs: 1500 });
+  const res = snoozeOne(r.c, r.opts);
+  assert.equal(r.typed.length, 0); assert.equal(res.aborted, 'relaunched');
+  fs.rmSync(r.home, { recursive: true });
+});
+
+test('RACE: no relaunch -> types once, after the shell was steady for 1.5s; beforeClose runs before SIGTERM', () => {
+  const r = raceSetup({ beforeClose: () => 'cleared the cmux resume binding' });
+  const res = snoozeOne(r.c, r.opts);
+  assert.equal(res.ok, true); assert.equal(r.typed.length, 1);
+  assert.ok(r.typed[0].at >= 1500, `typed at ${r.typed[0].at}ms`);
+  assert.match(r.typed[0].text, /--session claude-7fc7b64c/);
+  assert.deepEqual(r.calls, ['beforeClose', 'close'], 'binding cleared before the agent is closed');
+  assert.ok(r.logs.some((l) => /cleared the cmux resume binding/.test(l)));
+  assert.ok(findParked('7fc7b64c', r.env), 'record kept');
+  fs.rmSync(r.home, { recursive: true });
+});
+
+test('cmux beforeClose: clears the tab resume binding (workspace pinned); failure is a warning, not a stop', () => {
+  const seen = [];
+  const env = { AGENT_SNOOZE_CMUX: '/bin/cmux' };
+  const ok = cmux.beforeClose({ id: 'surface:2', workspace: 'workspace:1' }, { run: (cmd, args) => { seen.push([cmd, args]); return { ok: true, stdout: '', stderr: '' }; }, env });
+  assert.deepEqual(seen[0], ['/bin/cmux', ['surface', 'resume', 'clear', '--surface', 'surface:2', '--workspace', 'workspace:1']]);
+  assert.match(ok, /cleared/);
+  const bad = cmux.beforeClose({ id: 'surface:2' }, { run: () => ({ ok: false, stdout: '', stderr: 'Broken pipe' }), env });
+  assert.match(bad, /^WARN .*Broken pipe/);
+  assert.match(cmux.relaunchHint, /autoResumeAgentSessions/);
+});
+
+test('repark: will not type into a tab where an agent runs (even if the connector says shell)', () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'snz-rp2-'));
+  const env = { AGENT_SNOOZE_HOME: home, AGENT_SNOOZE_TMUX: '/fake/tmux' };
+  const rec = writeParked(R2(ID1, { cwd: '/w/a', pane: { connector: 'tmux', id: '%1', label: 's:0.0', shellPid: 1 } }), env);
+  const panes = [{ connector: 'tmux', id: '%4', shellPid: 900, tty: '/dev/ttys010', cwd: '/w/a', label: 's:0.0', current: 'zsh' }];
+  const calls = [];
+  const run = (cmd, args) => {
+    if (cmd === 'ps') return psTty([[900, 'S', '-zsh'], [901, 'S+', 'claude']])(cmd, args);
+    calls.push(args.join(' '));
+    if (args[0] === 'display-message' && args.includes('#{pane_current_command}')) return { ok: true, stdout: 'zsh\n', stderr: '' };
+    return { ok: true, stdout: '', stderr: '' };
+  };
+  const log = [];
+  reparkRun({ records: [rec], panes, procs: new Map(), env, run, log: (l) => log.push(l), apply: true, boot: 0, gate: { stableMs: 0, sleep: () => {} } });
+  assert.ok(!calls.some((c) => c.startsWith('send-keys')), 'nothing typed');
+  assert.ok(log.some((l) => /SKIP .*not typing \(claude pid 901/.test(l)), log.join('\n'));
+  fs.rmSync(home, { recursive: true });
 });
